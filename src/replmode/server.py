@@ -79,7 +79,7 @@ def _default_config_path() -> Path:
 CONFIG_PATH = _default_config_path()
 SCHEMA_CACHE_ROOT = Path(os.environ.get("REPLMODE_SCHEMA_CACHE", str(Path.home() / ".gemini/antigravity/mcp")))
 RTK_ENFORCE_PATH = Path(os.environ.get("REPLMODE_RTK_ENFORCE", str(Path.home() / ".local/bin/rtk-enforce")))
-SERVER_VERSION = "4.3.0"
+SERVER_VERSION = "4.4.0"
 
 # Capture the real JSON-RPC wire stdout before any exec() redirects sys.stdout.
 _WIRE_OUT = sys.stdout

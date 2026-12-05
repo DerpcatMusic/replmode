@@ -60,7 +60,7 @@ class TestReplmodeMCP(unittest.TestCase):
         try:
             init = rpc("initialize", {"protocolVersion": "2024-11-05"})
             self.assertEqual(init["result"]["serverInfo"]["name"], "replmode")
-            self.assertEqual(init["result"]["serverInfo"]["version"], "4.3.0")
+            self.assertEqual(init["result"]["serverInfo"]["version"], "4.4.0")
             tools = rpc("tools/list")["result"]["tools"]
             self.assertEqual([t["name"] for t in tools], ["codemode_search", "codemode_run"])
 
@@ -654,6 +654,73 @@ class TestGuardExecAndInstaller(unittest.TestCase):
                 if s:
                     s.close()
             proc.wait(timeout=5)
+
+    def test_swarm_worker_detection_and_cli_run(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            # 1. Test `replmode run` CLI directly (inline -c and stdin heredoc)
+            f1 = tdp / "sample.py"
+            f1.write_text("alpha = 1\nbeta = 2\n")
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(SRC)
+            r_cli = subprocess.run(
+                [sys.executable, "-m", "replmode", "run", "--cwd", str(tdp), "-c", "print(replace_all('alpha', 'omega', '.', word=True)['total_replacements'])"],
+                capture_output=True, text=True, env=env, timeout=10,
+            )
+            self.assertEqual(r_cli.returncode, 0, r_cli.stderr)
+            self.assertEqual(r_cli.stdout.strip(), "1")
+            self.assertIn("omega = 1", f1.read_text())
+
+            # 2. Synthetic Antigravity conversation_summaries.db with a swarm worker vs a builtin `self` subagent
+            dbp = tdp / "conversation_summaries.db"
+            con = sqlite3.connect(str(dbp))
+            con.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, nesting_depth INT, agent_name TEXT)")
+            con.execute("INSERT INTO conversation_summaries VALUES ('worker-cid', 1, 'w3-bridge-and-verify')")
+            con.execute("INSERT INTO conversation_summaries VALUES ('self-cid', 1, 'self')")
+            con.commit()
+            con.close()
+
+            worker_tp = str(tdp / "brain/worker-cid/.system_generated/logs/transcript.jsonl")
+            self_tp = str(tdp / "brain/self-cid/.system_generated/logs/transcript.jsonl")
+            big_300 = tdp / "mid.rs"
+            big_300.write_text("\n".join(f"let x_{i} = {i};" for i in range(300)) + "\n")
+
+            # Swarm worker: SessionStart points to `replmode run` (NOT nonexistent `codemode_run`)
+            rc, out = self._run_guard({"conversationId": "worker-cid", "transcriptPath": worker_tp}, "--harness", "antigravity", "--session-start")
+            self.assertIn("replmode run", out)
+
+            # Swarm worker: `replmode run <<'PY'` allowed untouched!
+            rc, out = self._run_guard({
+                "conversationId": "worker-cid", "transcriptPath": worker_tp,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "replmode run <<'PY'\nprint(1)\nPY"}},
+            })
+            self.assertEqual((rc, out), (0, ""))
+
+            # Swarm worker: `rg foo src/` auto-converts via replmode-exec (NO denial!)
+            rc, out = self._run_guard({
+                "conversationId": "worker-cid", "transcriptPath": worker_tp,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "rg foo src/"}},
+            })
+            self.assertEqual(json.loads(out)["decision"], "allow")
+            self.assertIn("--b64 ", json.loads(out)["overwrite"]["CommandLine"])
+
+            # Swarm worker: 300-line file allowed (<=400-line worker cap, prevents 100-line slice storms!)
+            rc, out = self._run_guard({
+                "conversationId": "worker-cid", "transcriptPath": worker_tp,
+                "toolCall": {"name": "read_file", "args": {"Path": str(big_300)}},
+            })
+            self.assertEqual((rc, out), (0, ""))
+
+            # Builtin `self` subagent (HAS MCP tools): 300-line file & `rg` STILL strictly enforced -> `codemode_run`!
+            rc, out = self._run_guard({
+                "conversationId": "self-cid", "transcriptPath": self_tp,
+                "toolCall": {"name": "read_file", "args": {"Path": str(big_300)}},
+            })
+            self.assertEqual(json.loads(out)["decision"], "deny")
+            self.assertIn("codemode_run", json.loads(out)["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()
