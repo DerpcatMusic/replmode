@@ -20,6 +20,7 @@ import argparse
 import datetime
 import json
 import os
+import re
 import socket
 import sqlite3
 import subprocess
@@ -60,6 +61,36 @@ def _parse_iso(ts: str | None) -> float | None:
         return datetime.datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp()
     except ValueError:
         return None
+
+
+_USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL | re.IGNORECASE)
+MIN_COOLDOWN_SECS = 6 * 3600  # Never re-dispatch within 6h if previous /compact didn't drop tokens
+
+
+def _extract_user_text(raw_content: Any) -> str:
+    if isinstance(raw_content, str):
+        txt = raw_content.strip()
+    elif isinstance(raw_content, dict):
+        txt = str(raw_content.get("text") or raw_content.get("user_response") or "").strip()
+    else:
+        return ""
+    m = _USER_REQ_RE.search(txt)
+    if m:
+        return m.group(1).strip()
+    return txt
+
+
+def _circuit_breaker_blocked(prev: dict[str, Any] | None, *, used_tok: int, now: float) -> str | None:
+    """Prevent infinite /compact loops if a prior dispatch did not reduce context tokens."""
+    if not isinstance(prev, dict):
+        return None
+    prev_ts = prev.get("ts")
+    prev_tok = prev.get("used_tokens")
+    if isinstance(prev_ts, (int, float)) and (now - prev_ts) < MIN_COOLDOWN_SECS:
+        # If tokens didn't drop meaningfully (<25% drop) after prior /compact, refuse to retry!
+        if isinstance(prev_tok, (int, float)) and prev_tok > 0 and used_tok >= int(prev_tok * 0.75):
+            return "prev_compact_ineffective"
+    return None
 
 
 def _load_state(path: Path = STATE_PATH) -> dict[str, Any]:
@@ -131,11 +162,7 @@ def _inspect_transcript(path: Path, now: float) -> dict[str, Any]:
         last_rec = obj
         t = obj.get("type")
         if t == "USER_INPUT":
-            c = obj.get("content")
-            if isinstance(c, str):
-                last_user_text = c.strip()
-            elif isinstance(c, dict):
-                last_user_text = str(c.get("text") or c.get("user_response") or "").strip()
+            last_user_text = _extract_user_text(obj.get("content"))
         elif t == "PLANNER_RESPONSE" and isinstance(obj.get("input_tokens"), (int, float)):
             inp = int(obj.get("input_tokens") or 0)
             cr = int(obj.get("cache_read_tokens") or 0)
@@ -300,6 +327,12 @@ def find_candidates(
                 info["skip"] = "already_dispatched"
                 inspected.append(info)
                 continue
+            cb_reason = _circuit_breaker_blocked(seen.get(tid), used_tok=used_tok, now=now)
+            if cb_reason:
+                info["idle_min"] = round(run_idle_min, 1)
+                info["skip"] = cb_reason
+                inspected.append(info)
+                continue
 
             pend_req = con.execute(
                 "SELECT COUNT(*) FROM orchestration_v2_projection_runtime_requests WHERE thread_id=? AND status='pending'",
@@ -413,7 +446,7 @@ def find_candidates(
                         last_txt = str(json.loads(last_msg[1]).get("text") or "").strip()
                     except ValueError:
                         pass
-            if last_txt.lower() == "/compact":
+            if _extract_user_text(last_txt).lower() == "/compact":
                 info["skip"] = "already_compact"
                 inspected.append(info)
                 continue
@@ -612,6 +645,11 @@ def find_native_candidates(
                 info["skip"] = "already_dispatched"
                 inspected.append(info)
                 continue
+            cb_reason = _circuit_breaker_blocked(seen.get(dedup_key), used_tok=used_tok, now=now)
+            if cb_reason:
+                info["skip"] = cb_reason
+                inspected.append(info)
+                continue
 
             info["dedup_key"] = dedup_key
             info["eligible"] = True
@@ -656,6 +694,11 @@ def main() -> int:
     ap.add_argument("--threshold", type=int, default=DEFAULT_THRESHOLD, help="Min context tokens (default 350000)")
     ap.add_argument("--min-idle", type=float, default=DEFAULT_MIN_IDLE_MIN, help="Min idle minutes (default 22)")
     ap.add_argument("--max-idle", type=float, default=DEFAULT_MAX_IDLE_MIN, help="Max idle minutes (default 34)")
+    ap.add_argument(
+        "--enable-native-bridge-compact",
+        action="store_true",
+        help="Opt-in: dispatch /compact to Native Antigravity App over t3-bridge (disabled by default; ConversationService/SendMessage does not intercept /compact).",
+    )
     args = ap.parse_args()
 
     if not args.dry_run and not _idle_compaction_enabled():
@@ -698,13 +741,14 @@ def main() -> int:
         if rc == 0:
             state[tid] = {"run_id": x["run_id"], "ts": now, "used_tokens": x["used_tokens"]}
             dirty = True
-    for x in nat_elig:
-        cid = x["thread_id"]
-        rc, out = dispatch_native_compact(cid)
-        print(f"agy-idle-compactor [native-agy]: /compact -> {cid} ({x['used_tokens']:,} tok, idle {x['idle_min']}m) rc={rc} {out[:160]}", flush=True)
-        if rc == 0:
-            state[x["dedup_key"]] = {"step_count": x["step_count"], "ts": now, "used_tokens": x["used_tokens"]}
-            dirty = True
+    if args.enable_native_bridge_compact:
+        for x in nat_elig:
+            cid = x["thread_id"]
+            rc, out = dispatch_native_compact(cid)
+            print(f"agy-idle-compactor [native-agy]: /compact -> {cid} ({x['used_tokens']:,} tok, idle {x['idle_min']}m) rc={rc} {out[:160]}", flush=True)
+            if rc == 0:
+                state[x["dedup_key"]] = {"step_count": x["step_count"], "ts": now, "used_tokens": x["used_tokens"]}
+                dirty = True
     if dirty:
         _save_state(state)
     return 0

@@ -60,7 +60,7 @@ class TestReplmodeMCP(unittest.TestCase):
         try:
             init = rpc("initialize", {"protocolVersion": "2024-11-05"})
             self.assertEqual(init["result"]["serverInfo"]["name"], "replmode")
-            self.assertEqual(init["result"]["serverInfo"]["version"], "4.4.0")
+            self.assertEqual(init["result"]["serverInfo"]["version"], "4.4.1")
             tools = rpc("tools/list")["result"]["tools"]
             self.assertEqual([t["name"] for t in tools], ["codemode_search", "codemode_run"])
 
@@ -301,6 +301,19 @@ class TestCacheGuardAndIdleCompactor(unittest.TestCase):
             srv.close()
             self.assertEqual(rc_b, 2)
             self.assertEqual(rc_i, 0)
+
+            # Anti-loop regression: XML-wrapped <USER_REQUEST>/compact</USER_REQUEST> & ineffective retry blocked!
+            self.assertEqual(
+                idle_compactor._extract_user_text("<USER_REQUEST>\n/compact\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x"),
+                "/compact",
+            )
+            self.assertEqual(
+                idle_compactor._circuit_breaker_blocked({"ts": now - 1500, "used_tokens": 399000}, used_tok=399100, now=now),
+                "prev_compact_ineffective",
+            )
+            self.assertIsNone(
+                idle_compactor._circuit_breaker_blocked({"ts": now - 1500, "used_tokens": 399000}, used_tok=120000, now=now)
+            )
 
 
 class TestGuardExecAndInstaller(unittest.TestCase):
