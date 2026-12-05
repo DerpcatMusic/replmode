@@ -395,10 +395,10 @@ def bench_7_hook_auto_convert() -> dict[str, Any]:
         raw_out = subprocess.run([sys.executable, "-c", rogue_cmd.split("-c ", 1)[1].strip("'")], capture_output=True, text=True).stdout
         raw_bytes = len(raw_out)
 
-        # 1. PreToolUse guard auto-converts command
+        # 1. PreToolUse guard auto-converts command (--mode auto)
         t0 = time.perf_counter()
         g = subprocess.run(
-            [sys.executable, "-m", "replmode", "guard", "--harness", "antigravity", "--mode", "hybrid"],
+            [sys.executable, "-m", "replmode", "guard", "--harness", "antigravity", "--mode", "auto"],
             input=json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": rogue_cmd, "WaitMsBeforeAsync": 3000}}}),
             capture_output=True, text=True, env=env, check=True,
         )

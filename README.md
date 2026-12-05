@@ -28,7 +28,7 @@ I built **`replmode`** after watching **Google Antigravity** burn through quota 
 
 **`replmode`** replaces the entire 4-server stack with **one stdlib-only Python process** exposing **just 2 MCP tools (`codemode_search` + `codemode_run`)** — **plus universal `PreToolUse` hooks** that enforce it automatically and auto-compress rogue shell output into shared FTS5 with **zero wasted turns**.
 
-![replmode v4.1.0 benchmark results](docs/benchmarks.svg)
+![replmode v4.2.0 benchmark results](docs/benchmarks.svg)
 
 ---
 
@@ -77,38 +77,37 @@ replmode uninstall all
 
 ---
 
-## Why hooks matter: Enforcement + Zero-Turn Auto-Convert
+## Why hooks matter: Code-Mode-First Enforcement (95% routed)
 
-Prompting an agent *"please use Code Mode"* fails ~30% of the time in long sessions. Blindly blocking *every* shell command breaks builds, tests, and background daemons.
+Prompting an agent *"please use Code Mode"* fails constantly in long sessions — across 880 real tool calls in 20 coding sessions, **95.0% of native shell calls didn't need a shell at all**. Only **5.0%** (builds, tests, daemons, mutating git/PRs) genuinely belonged on native `run_command`/`Bash`.
 
-**`replmode-guard`** solves both using **merit-based 3-bucket routing** across **Antigravity (`overwrite`)**, **Claude Code (`updatedInput`)**, and **Codex (`updatedInput`)**:
+**`replmode-guard`** enforces **Code Mode First (`--mode enforce`, default)** across **Antigravity**, **Claude Code**, and **Codex**:
 
 ```text
-Agent tool call (run_command / Bash / read_file / Read / Grep / Glob)
+Agent tool call (run_command / Bash / read_file / Read / Grep / Glob / WebFetch / list_dir)
    │
-   ├─► 1. Builds, tests, daemons, mutating git, media, <=250-line reads
-   │      └─► ALLOW untouched (stays native + streams / backgrounds normally)
+   ├─► 5% — Builds, tests, daemons, mutating git/gh/systemctl, media, <=120-line reads
+   │         └─► ALLOW untouched (streams / backgrounds / renders natively)
    │
-   ├─► 2. Huge >250-line reads, Grep/Glob, cat/rg/find/nl/head/tail
-   │      └─► DENY + crisp redirect ─► agent batches in `codemode_run` (REPL / FTS5 / LSP)
-   │
-   └─► 3. General shell commands (git log/diff/show, curl, jq, pipes, python -c, etc.)
-          └─► AUTO-CONVERT via `overwrite` / `updatedInput` ─► `replmode-exec --b64 <cmd>`
-                 ├─ small output  ──► passes through verbatim (0 overhead, 0 extra turn)
-                 └─ large output  ──► auto-indexes into shared SQLite FTS5 + stash!
-                                      inline context gets compact head/tail + 1-line query hint
+   └─► 95% — Everything else: git/gh/cargo read queries, journalctl, curl, jq, pipes, chains,
+             >120-line reads, Grep/Glob/WebFetch/list_dir/find_by_name/view_file_outline
+             ├─► enforce (default): DENY + redirect ─► agent batches in `codemode_run`
+             │                      (persistent L2 REPL + FTS5 + Lazy LSP + `fetch()` + `par()`)
+             └─► hybrid / auto    : transparently AUTO-CONVERT via `overwrite` / `updatedInput`
+                                    ─► `replmode-exec --b64 <cmd>` ─► shared SQLite FTS5 + stash (0 extra turns)
 ```
 
 Pick your enforcement strictness at install time (`--mode`):
 
-| Mode | Unbounded reads / `Grep` / `cat` / `rg` | General shell (`git log`, `curl`, pipes…) | Builds / tests / daemons | Best for |
+| Mode | Unbounded `>120`-line reads, `Grep`/`Glob`/`WebFetch`, `git`/`gh` queries, pipes & chains | Standalone ad-hoc shell commands | Builds / tests / daemons / mutating git | Best for |
 |---|---|---|---|---|
-| **`hybrid`** *(default)* | Deny → redirect to `codemode_run` | **Auto-convert** via `replmode-exec` (0 extra turn) | Allow native | Best balance of speed + savings |
-| **`strict`** | Deny → redirect to `codemode_run` | Deny → redirect to `codemode_run` | Allow native | Maximum REPL/LSP discipline |
-| **`auto`** | Deny huge reads; auto-convert shell | **Auto-convert** via `replmode-exec` (0 extra turn) | Allow native | Zero shell denials |
+| **`enforce`** *(default)* | **Deny → `codemode_run`** | **Deny → `codemode_run`** | Allow native | **Maximum REPL/LSP/batching (~95% in Code Mode)** |
+| **`hybrid`** | **Deny → `codemode_run`** | **Auto-convert** via `replmode-exec` (0 extra turn) | Allow native | Strict inspection + flexible ad-hoc CLIs |
+| **`auto`** | Deny `>120`-line reads; auto-convert shell | **Auto-convert** via `replmode-exec` (0 extra turn) | Allow native | Zero shell denials |
 
 ```bash
-replmode install antigravity --mode hybrid   # or --mode strict | --mode auto
+replmode install antigravity                 # defaults to --mode enforce
+# replmode install antigravity --mode hybrid # or --mode auto
 ```
 
 ---
@@ -149,13 +148,14 @@ Run `python3 bench/run_bench.py` on your own machine (`bench/results.json`):
 <summary><b>Built-in Python helpers inside <code>codemode_run</code></b></summary>
 
 ```python
-# Files & Search
+# Files, Search & Web
 read(path, start=1, end=None, max_chars=24000)
 read_many(paths, start=1, end=None, max_chars_each=8000)
 outline(path, max_items=120)
 rg(pattern, path=".", glob=None, max_hits=100, ignore_case=False)
 ctx(path, line, before=8, after=12)
 files(path=".", glob=None, max_files=500)
+fetch(url, index_as=None, max_chars=24000)   # HTML-to-text + auto-FTS5 indexing
 
 # Atomic Edits & Shell (dual-mode ShResult: str AND `rc, out = sh(...)` + auto RTK)
 edit(path, old, new, count=1)

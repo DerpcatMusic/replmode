@@ -149,7 +149,7 @@ def install_antigravity(
             ],
             "PreToolUse": [
                 {
-                    "matcher": "read_file|view_file|grep_search|find_by_name|list_dir|run_command",
+                    "matcher": "read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir|run_command",
                     "hooks": [
                         {"type": "command", "command": guard_pre, "timeout": 5}
                     ],
@@ -215,7 +215,7 @@ def install_claude(*, home: Path, mcp_name: str, mode: str, dry_run: bool) -> li
     hooks["PreToolUse"] = _upsert_hook_list(
         list(hooks.get("PreToolUse") or []),
         new_entry={
-            "matcher": "Bash|Read|Grep|Glob",
+            "matcher": "Bash|Read|Grep|Glob|WebFetch",
             "hooks": [{"type": "command", "command": guard_pre, "timeout": 5}],
         },
     )
@@ -449,9 +449,9 @@ def main_install(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--mode",
-        choices=("hybrid", "strict", "auto"),
-        default="hybrid",
-        help="Enforcement mode: hybrid (default: deny big reads/greps + auto-convert general shell), strict (deny all non-build shell), auto (auto-convert all non-build shell).",
+        choices=("enforce", "strict", "hybrid", "auto"),
+        default="enforce",
+        help="Enforcement mode: enforce (default: Code Mode First — routes ~95%% of commands + >120-line reads + Grep/Glob/WebFetch to codemode_run), hybrid (deny inspection/pipes/chains + auto-convert standalone commands), auto (auto-convert all non-build shell via replmode-exec).",
     )
     parser.add_argument("--mcp-name", default="codemode", help="MCP server key name (default: codemode).")
     parser.add_argument("--with-cache-guard", action="store_true", help="Also wire Antigravity PreInvocation cache guard.")

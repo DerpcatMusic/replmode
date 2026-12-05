@@ -60,7 +60,7 @@ class TestReplmodeMCP(unittest.TestCase):
         try:
             init = rpc("initialize", {"protocolVersion": "2024-11-05"})
             self.assertEqual(init["result"]["serverInfo"]["name"], "replmode")
-            self.assertEqual(init["result"]["serverInfo"]["version"], "4.1.0")
+            self.assertEqual(init["result"]["serverInfo"]["version"], "4.2.0")
             tools = rpc("tools/list")["result"]["tools"]
             self.assertEqual([t["name"] for t in tools], ["codemode_search", "codemode_run"])
 
@@ -320,44 +320,74 @@ class TestGuardExecAndInstaller(unittest.TestCase):
             img_file.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 50000)
 
             # 1. Antigravity allowlist -> MUST emit empty stdout (silent exit 0)
-            for cmd in ("blaze test -p foo", "cargo test --lib", "git push origin feat", "pytest tests/"):
+            for cmd in (
+                "blaze test -p foo",
+                "cargo test --lib",
+                "git push origin feat",
+                "pytest tests/",
+                "gh pr create --fill",
+                "systemctl --user restart agy-usage",
+            ):
                 rc, out = self._run_guard(
                     {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd, "WaitMsBeforeAsync": 5000}}},
-                    "--mode", "hybrid",
+                    "--mode", "enforce",
                 )
                 self.assertEqual((rc, out), (0, ""), f"Expected allow for {cmd}")
 
             # Daemon allowed
             rc, out = self._run_guard(
                 {"toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -m http.server", "IsDaemon": True}}},
-                "--mode", "strict",
+                "--mode", "enforce",
             )
             self.assertEqual((rc, out), (0, ""))
 
-            # Media & bounded slice allowed
+            # Media & bounded <=120-line slice allowed
             rc, out = self._run_guard({"toolCall": {"name": "read_file", "args": {"Path": str(img_file)}}})
             self.assertEqual((rc, out), (0, ""))
             rc, out = self._run_guard({"toolCall": {"name": "read_file", "args": {"Path": str(big_file), "StartLine": 1, "EndLine": 100}}})
             self.assertEqual((rc, out), (0, ""))
 
-            # 2. Unbounded large read -> deny on both Antigravity and Claude
+            # 2. Unbounded & >120-line read -> deny on both Antigravity and Claude
             rc, out = self._run_guard({"toolCall": {"name": "read_file", "args": {"Path": str(big_file)}}})
             self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["decision"], "deny")
+
+            rc, out = self._run_guard({"toolCall": {"name": "read_file", "args": {"Path": str(big_file), "StartLine": 1, "EndLine": 180}}})
             self.assertEqual(json.loads(out)["decision"], "deny")
 
             rc, out = self._run_guard({"tool_name": "Read", "tool_input": {"file_path": str(big_file)}})
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny")
 
-            # 3. Hybrid: deny pure file-dump/search, auto-convert general shell
-            rc, out = self._run_guard(
-                {"toolCall": {"name": "run_command", "args": {"CommandLine": "rg foo src/"}}},
-                "--mode", "hybrid",
-            )
+            # 3. Default `enforce` mode blocks read-only queries, inline python, WebFetch, pipes & chains!
+            for blocked_cmd in (
+                "rg foo src/",
+                "git log -n 50 --stat",
+                "gh pr list --state open",
+                "gh api repos/foo/bar",
+                "systemctl --user status agy-usage",
+                "journalctl -u foo -n 50",
+                "cargo metadata --no-deps",
+                "python3 -c 'print(1)'",
+                "curl -s https://example.com",
+                "git status && ls -la",
+            ):
+                rc, out = self._run_guard(
+                    {"toolCall": {"name": "run_command", "args": {"CommandLine": blocked_cmd}}},
+                )
+                self.assertEqual(json.loads(out)["decision"], "deny", f"Expected deny in default enforce for {blocked_cmd}")
+
+            # WebFetch & view_file_outline blocked -> redirected to codemode_run
+            rc, out = self._run_guard({"tool_name": "WebFetch", "tool_input": {"url": "https://example.com"}})
+            self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertIn("fetch(", json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"])
+
+            rc, out = self._run_guard({"toolCall": {"name": "view_file_outline", "args": {"AbsolutePath": str(big_file)}}})
             self.assertEqual(json.loads(out)["decision"], "deny")
 
+            # 4. Hybrid mode denies inspection/git/pipes but auto-converts standalone ad-hoc tools
             rc, out = self._run_guard(
-                {"toolCall": {"name": "run_command", "args": {"CommandLine": "git log -n 200 --stat", "WaitMsBeforeAsync": 3000}}},
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "kubectl get pods", "WaitMsBeforeAsync": 3000}}},
                 "--mode", "hybrid",
             )
             parsed = json.loads(out)
@@ -365,21 +395,14 @@ class TestGuardExecAndInstaller(unittest.TestCase):
             self.assertIn("--b64 ", parsed["overwrite"]["CommandLine"])
             self.assertEqual(parsed["overwrite"]["WaitMsBeforeAsync"], 10000)
 
-            # Claude/Codex auto-convert via updatedInput
+            # Claude/Codex auto-convert via updatedInput (--mode auto)
             rc, out = self._run_guard(
                 {"tool_name": "Bash", "tool_input": {"command": "git log -n 50 | head -20"}},
-                "--mode", "hybrid",
+                "--mode", "auto",
             )
             parsed = json.loads(out)
             self.assertEqual(parsed["hookSpecificOutput"]["permissionDecision"], "allow")
             self.assertIn("--b64 ", parsed["hookSpecificOutput"]["updatedInput"]["command"])
-
-            # Strict mode denies convertible shell
-            rc, out = self._run_guard(
-                {"toolCall": {"name": "run_command", "args": {"CommandLine": "git log -n 50"}}},
-                "--mode", "strict",
-            )
-            self.assertEqual(json.loads(out)["decision"], "deny")
 
             # Auto mode auto-converts even `cat`
             rc, out = self._run_guard(
@@ -394,6 +417,50 @@ class TestGuardExecAndInstaller(unittest.TestCase):
             self.assertIn("injectSteps", json.loads(out))
             rc, out = self._run_guard({"hook_event_name": "SessionStart"}, "--harness", "claude", "--session-start")
             self.assertIn("additionalContext", json.loads(out)["hookSpecificOutput"])
+
+    def test_fetch_helper_strips_html_and_indexes_fts5(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        html_body = (
+            "<html><head><script>evil_js()</script><style>.x{color:red}</style></head>"
+            "<body><h1>Replmode Docs</h1><p>Use FETCH_NEEDLE_99 for clean HTML indexing.</p></body></html>"
+        ).encode("utf-8")
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(html_body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.handle_request, daemon=True)
+        th.start()
+
+        proc, rpc, run = _spawn_mcp()
+        try:
+            rpc("initialize", {"protocolVersion": "2024-11-05"})
+            out = run(
+                f"txt = fetch('http://127.0.0.1:{port}/docs', index_as='web:docs')\n"
+                "hits = fts_search('FETCH_NEEDLE_99', source='web:docs')\n"
+                "print(json.dumps({'has_script': 'evil_js' in txt, 'has_text': 'Replmode Docs' in txt, 'fts_hits': len(hits)}))"
+            )
+            parsed = json.loads(out)
+            self.assertFalse(parsed["has_script"])
+            self.assertTrue(parsed["has_text"])
+            self.assertEqual(parsed["fts_hits"], 1)
+        finally:
+            th.join(timeout=2)
+            srv.server_close()
+            proc.terminate()
+            proc.wait(timeout=5)
+            for s in (proc.stdin, proc.stdout, proc.stderr):
+                if s:
+                    s.close()
 
     def test_exec_wrap_shared_fts_and_mcp_bridge(self) -> None:
         with tempfile.TemporaryDirectory() as td:
