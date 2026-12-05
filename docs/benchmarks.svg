@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 510" width="980" height="510" role="img" aria-label="replmode v4.1.0 measured benchmark results">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 510" width="980" height="510" role="img" aria-label="replmode v4.2.0 measured benchmark results">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#090d16"/>
@@ -33,7 +33,7 @@
   <rect x="708" y="31" width="12" height="12" rx="3" fill="#475569"/>
   <text x="726" y="41" fill="#cbd5e1" font-family="ui-sans-serif, sans-serif" font-size="12">Baseline</text>
   <rect x="795" y="31" width="12" height="12" rx="3" fill="url(#barRepl)"/>
-  <text x="813" y="41" fill="#e2e8f0" font-family="ui-sans-serif, sans-serif" font-size="12" font-weight="600">replmode v4.1</text>
+  <text x="813" y="41" fill="#e2e8f0" font-family="ui-sans-serif, sans-serif" font-size="12" font-weight="600">replmode v4.2</text>
 
   <line x1="36" y1="92" x2="944" y2="92" stroke="#1e293b" stroke-width="1"/>
 

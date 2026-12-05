@@ -30,7 +30,7 @@ def main(argv: list[str] | None = None) -> int:
             f"replmode {__version__} — 2-tool Persistent Python REPL + Hybrid FTS5 + Lazy LSP MCP & Hook Suite\n\n"
             "Usage:\n"
             "  replmode [mcp]                          Start stdio MCP server (default)\n"
-            "  replmode install [antigravity|claude|codex|all] [--mode hybrid|strict|auto]\n"
+            "  replmode install [antigravity|claude|codex|all] [--mode enforce|hybrid|auto]\n"
             "  replmode uninstall [antigravity|claude|codex|all]\n"
             "  replmode doctor                         Check MCP, hooks, FTS5 & LSP setup\n"
             "  replmode guard [options]                Run PreToolUse / SessionStart hook\n"

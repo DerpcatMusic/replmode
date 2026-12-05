@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
-"""replmode-guard: universal PreToolUse + SessionStart hook for Antigravity, Claude Code & Codex.
+"""replmode-guard: Code-Mode-First PreToolUse + SessionStart hook for Antigravity, Claude Code & Codex.
 
 Three enforcement modes (`--mode` or `REPLMODE_GUARD_MODE`):
-  - `hybrid` (default, recommended):
-      * Native-allowed commands (daemons, builds, tests, mutating git, repo scripts) -> Allow untouched.
-      * Unbounded >250-line reads, native Grep/Glob, and raw file-dump/search shell commands
-        (`cat`, `head`, `tail`, `nl`, `sed -n`, `rg`, `grep`, `find`, `fd`, `tree`) -> Deny + redirect
-        to `codemode_run` so the agent uses persistent L2 REPL, hybrid FTS5, and LSP.
-      * All other shell commands (`git log/diff/show`, `curl`, `jq`, piped/compound commands,
-        `python3 -c`, `kubectl`, etc.) -> Transparently Auto-Convert via `overwrite` (Antigravity)
-        or `updatedInput` (Claude Code / Codex) into `replmode-exec --b64 <cmd>`.
-        Zero wasted LLM round-trip + automatic FTS5/stash compression on large outputs!
-  - `strict`:
-      * Denies ALL non-native-allowed shell commands and unbounded reads, redirecting to `codemode_run`.
+  - `enforce` (DEFAULT — "Code Mode First"; alias `strict`):
+      * ONLY genuinely un-codemodeable native work stays native:
+        daemons (`IsDaemon=true`), long-running builds/tests/package installs,
+        mutating VCS/infra ops (`git commit/push/rebase`, `wt`, `refinery`, `docker`, `ssh`, `sudo`,
+        mutating `systemctl`/`gh`), multimodal media (images/PDFs/audio/video),
+        skill/manifest files, and small/bounded <=120-line (<=8 KB) reads.
+      * EVERYTHING else (~95% of real commands: git log/diff/show/status, gh pr list/view/api,
+        cargo metadata/tree, journalctl, systemctl status, curl, jq, ls, find, rg, cat, nl, sed,
+        awk, python -c, pipes, chains, >120-line reads, Grep/Glob/WebFetch/list_dir/find_by_name)
+        is DENIED and redirected to `codemode_run` so the agent batches work in ONE persistent
+        L2 Python REPL + Hybrid FTS5 + Lazy LSP turn.
+  - `hybrid`:
+      * Denies unbounded reads, native search/fetch tools, raw dump/search shell commands,
+        git/gh read queries, and pipes/chains -> redirects to `codemode_run`.
+      * Transparently auto-converts standalone ad-hoc shell commands via `overwrite` / `updatedInput`
+        into `replmode-exec --b64 <cmd>` (shared FTS5 + stash, 0 wasted turns).
   - `auto`:
-      * Auto-converts ALL non-native-allowed shell commands through `replmode-exec` (zero shell denials)
-        while still guarding unbounded >250-line text reads.
+      * Zero shell denials: auto-converts all non-allowlisted shell commands through `replmode-exec`
+        while still guarding >120-line unbounded text reads.
 """
 from __future__ import annotations
 
@@ -31,9 +36,9 @@ from typing import Any
 
 from .exec_wrap import encode_cmd_b64
 
-DEFAULT_MAX_LINES = int(os.environ.get("REPLMODE_GUARD_MAX_LINES", "250"))
-DEFAULT_MAX_BYTES = int(os.environ.get("REPLMODE_GUARD_MAX_BYTES", "16384"))
-DEFAULT_MODE = os.environ.get("REPLMODE_GUARD_MODE", "hybrid").strip().lower()
+DEFAULT_MAX_LINES = int(os.environ.get("REPLMODE_GUARD_MAX_LINES", "120"))
+DEFAULT_MAX_BYTES = int(os.environ.get("REPLMODE_GUARD_MAX_BYTES", "8192"))
+DEFAULT_MODE = os.environ.get("REPLMODE_GUARD_MODE", "enforce").strip().lower()
 
 EXEMPT_EXTS = {
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico", ".svg",
@@ -44,11 +49,13 @@ EXEMPT_NAMES = {
     "Cargo.toml", "package.json", "pyproject.toml",
 }
 
-# Long-running / daemon / build / test / mutating-infra executables that stay native.
+# STRICT allowlist: ONLY long-running builds/tests/daemons/mutating-infra stay native.
+# Read-only log/metadata dumps (`journalctl`, `systemctl status`, `gh pr list/view/api`,
+# `cargo metadata/tree`, `git log/diff/show/status`) are intentionally EXCLUDED -> `codemode_run`.
 ALLOWED_RUN_BINS = {
     "build-slot", "blaze", "blaze-v2", "matari", "refinery", "wt", "jj", "jj-mega",
     "copybara", "cmake", "ninja", "make", "meson", "pytest", "docker", "podman",
-    "systemctl", "journalctl", "systemd-run", "sudo", "ssh", "scp", "rsync", "gh",
+    "systemd-run", "sudo", "ssh", "scp", "rsync",
     "cargo-mutants", "cargo-nextest", "miri", "kani", "replmode-exec",
 }
 ALLOWED_CARGO_SUBS = {
@@ -58,19 +65,37 @@ ALLOWED_CARGO_SUBS = {
 }
 ALLOWED_BUN_SUBS = {"test", "build", "install", "add", "remove", "run", "x", "dev", "update"}
 ALLOWED_NPM_SUBS = {"test", "build", "install", "ci", "run", "exec", "update"}
-ALLOWED_UV_SUBS = {"sync", "run", "pip", "build", "venv", "tool"}
+ALLOWED_UV_SUBS = {"sync", "build", "venv", "tool"}
 ALLOWED_GO_SUBS = {"test", "build", "vet", "run", "mod", "generate"}
 ALLOWED_GIT_SUBS = {
     "push", "pull", "fetch", "clone", "rebase", "merge", "cherry-pick",
     "checkout", "switch", "reset", "wip", "commit", "stash", "am", "apply",
     "gc", "fsck", "submodule",
 }
+ALLOWED_SYSTEMCTL_SUBS = {
+    "start", "stop", "restart", "reload", "enable", "disable",
+    "daemon-reload", "reset-failed", "mask", "unmask",
+}
+ALLOWED_GH_MUTATING: dict[str, set[str]] = {
+    "pr": {"create", "merge", "close", "reopen", "checkout", "review", "comment", "edit", "ready"},
+    "issue": {"create", "close", "reopen", "comment", "edit"},
+    "release": {"create", "delete", "upload", "edit"},
+    "repo": {"create", "clone", "fork", "edit", "delete"},
+    "run": {"rerun", "cancel"},
+}
 
-# Pure file-dump / search commands that strongly belong in `codemode_run` (L2 REPL / FTS5 / LSP).
+# Pure inspection/search/read-query binaries that MUST redirect to `codemode_run` even in `hybrid`.
 DENY_INSPECT_BINS = {
     "cat", "head", "tail", "nl", "bat", "less", "more",
     "rg", "grep", "egrep", "fgrep", "ag", "ack",
-    "find", "fd", "fdfind", "tree", "wc",
+    "find", "fd", "fdfind", "tree", "wc", "ls", "ll",
+    "curl", "wget", "jq", "awk", "journalctl", "diff",
+}
+
+NATIVE_REDIRECT_TOOLS = {
+    "Grep", "Glob", "WebFetch",
+    "grep_search", "find_by_name", "list_dir",
+    "view_file_outline", "view_code_item",
 }
 
 LEADING_CD_RE = re.compile(r"^\s*cd\s+(?:'[^']*'|\"[^\"]*\"|\S+)\s*&&\s*(.+)$", re.DOTALL)
@@ -78,12 +103,19 @@ ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 SHELL_CHAIN_RE = re.compile(r"(<<|\|\||[;`\n]|&&)")
 
 SESSION_START_PROMPT = (
-    "[replmode active] Use `codemode_run` (`read()`, `read_many()`, `outline()`, `rg()`, `files()`, "
-    "`git()`, `sh()`, `patch_many()`, `par()`, `fts_index()`/`fts_search()`, `lsp_symbols()`/`lsp_refs()`, "
-    "`history_search()`, `stash_set()`/`stash_get()`) for file inspection, code search, log analysis, and "
-    "multi-step commands. Persistent L2 Python variables and `_LAST_OUT` survive across calls; `history_search` "
-    "survives `/compact`. Reserve native shell/Bash for daemons, long builds/tests, and mutating git ops."
+    "[replmode active — Code Mode First] Batch file inspection, search, git/gh queries, web fetches, "
+    "log analysis, and multi-file edits inside `codemode_run` (`read_many()`, `outline()`, `rg()`, `files()`, "
+    "`git()`, `fetch()`, `sh()`, `patch_many()`, `par()`, `fts_index()`/`fts_search()`, `lsp_symbols()`/`lsp_refs()`, "
+    "`history_search()`, `stash_set()`/`stash_get()`). Persistent L2 variables & `_LAST_OUT` survive turns; "
+    "`history_search` survives `/compact`. Reserve native shell strictly for daemons, builds/tests, and mutating git/infra."
 )
+
+
+def _normalize_mode(mode: str) -> str:
+    m = (mode or "enforce").strip().lower()
+    if m == "strict":
+        return "enforce"
+    return m if m in ("enforce", "hybrid", "auto") else "enforce"
 
 
 def _resolve_exec_bin() -> str:
@@ -105,7 +137,6 @@ def detect_harness(payload: dict[str, Any], explicit: str = "auto") -> str:
     if "toolCall" in payload or "conversationId" in payload or "workspacePaths" in payload:
         return "antigravity"
     if "tool_name" in payload or "tool_input" in payload or "hook_event_name" in payload:
-        # Claude Code & Codex share the same hookSpecificOutput PreToolUse/SessionStart contract
         return "claude"
     return "antigravity"
 
@@ -220,10 +251,10 @@ def classify_command(cmd: str, args: dict[str, Any]) -> tuple[str, str]:
         rest = m.group(1).strip()
 
     if SHELL_CHAIN_RE.search(rest):
-        return "convertible", "chained command"
+        return "deny_inspect", "chained command"
 
     if re.search(r"(?<!2)>\s*[^&]|\|", rest):
-        return "convertible", "piped/redirected command"
+        return "deny_inspect", "piped/redirected command"
 
     try:
         tokens = shlex.split(rest)
@@ -236,6 +267,7 @@ def classify_command(cmd: str, args: dict[str, Any]) -> tuple[str, str]:
 
     exe = Path(tokens[0]).name
     sub = tokens[1] if len(tokens) > 1 else ""
+    sub2 = tokens[2] if len(tokens) > 2 else ""
 
     if exe in ALLOWED_RUN_BINS:
         return "allow", exe
@@ -245,10 +277,29 @@ def classify_command(cmd: str, args: dict[str, Any]) -> tuple[str, str]:
         return "allow", f"bun {sub}"
     if exe in {"npm", "pnpm", "yarn"} and sub in ALLOWED_NPM_SUBS:
         return "allow", f"{exe} {sub}"
-    if exe == "uv" and sub in ALLOWED_UV_SUBS:
-        return "allow", f"uv {sub}"
+    if exe == "uv":
+        if sub in ALLOWED_UV_SUBS:
+            return "allow", f"uv {sub}"
+        if sub == "pip" and sub2 in {"install", "uninstall", "sync", "compile"}:
+            return "allow", f"uv pip {sub2}"
+        return "deny_inspect", f"uv {sub or 'query'}"
     if exe == "go" and sub in ALLOWED_GO_SUBS:
         return "allow", f"go {sub}"
+    if exe == "systemctl":
+        # Skip flags like --user before checking subcommand
+        j = 1
+        while j < len(tokens) and tokens[j].startswith("-"):
+            j += 1
+        ssub = tokens[j] if j < len(tokens) else ""
+        if ssub in ALLOWED_SYSTEMCTL_SUBS:
+            return "allow", f"systemctl {ssub}"
+        return "deny_inspect", f"systemctl {ssub or 'status'}"
+    if exe == "gh":
+        if sub == "auth":
+            return "allow", "gh auth"
+        if sub in ALLOWED_GH_MUTATING and sub2 in ALLOWED_GH_MUTATING[sub]:
+            return "allow", f"gh {sub} {sub2}"
+        return "deny_inspect", f"gh {sub or 'query'} {sub2}".strip()
     if exe == "git":
         j = 1
         while j < len(tokens):
@@ -263,7 +314,7 @@ def classify_command(cmd: str, args: dict[str, Any]) -> tuple[str, str]:
             return "allow", f"git {gsub}"
         if gsub == "worktree" and j + 1 < len(tokens) and tokens[j + 1] in {"add", "remove", "prune", "move"}:
             return "allow", f"git worktree {tokens[j + 1]}"
-        return "convertible", f"git {gsub or 'query'}"
+        return "deny_inspect", f"git {gsub or 'query'}"
 
     # Repo scripts under tools/ or scripts/
     if exe in {"python", "python3", "bash", "sh"} and sub and not sub.startswith("-"):
@@ -272,7 +323,12 @@ def classify_command(cmd: str, args: dict[str, Any]) -> tuple[str, str]:
     if tokens[0].startswith(("./tools/", "tools/", "./scripts/", "scripts/")):
         return "allow", tokens[0]
 
-    # Pure file-dump / search commands belong in codemode_run's Python/FTS5/LSP helpers
+    # Inline scripting (`python3 -c`, `node -e`) belongs directly in `codemode_run`!
+    if exe in {"python", "python3"} and sub in {"-c", "-"}:
+        return "deny_inspect", f"{exe} {sub}"
+    if exe in {"node", "bun"} and sub in {"-e", "-p"}:
+        return "deny_inspect", f"{exe} {sub}"
+
     if exe in DENY_INSPECT_BINS:
         return "deny_inspect", exe
     if exe == "sed" and "-n" in tokens[1:]:
@@ -297,7 +353,6 @@ def _check_read(harness: str, args: dict[str, Any], max_lines: int, max_bytes: i
     except OSError:
         return emit_allow()
 
-    # Antigravity: StartLine/EndLine; Claude Code: offset/limit
     start = args.get("StartLine") or args.get("offset")
     end = args.get("EndLine")
     limit = args.get("limit")
@@ -318,7 +373,7 @@ def _check_read(harness: str, args: dict[str, Any], max_lines: int, max_bytes: i
     except OSError:
         return emit_allow()
 
-    if size <= max_bytes * 2 and line_count <= max_lines:
+    if size <= max_bytes and line_count <= max_lines:
         return emit_allow()
 
     kb = size / 1024.0
@@ -332,8 +387,8 @@ def _check_read(harness: str, args: dict[str, Any], max_lines: int, max_bytes: i
     return emit_deny(
         harness,
         f"replmode-guard: `{p.name}` is {line_count_s} lines ({kb:.1f} KB); {span_note} exceeds "
-        f"{max_lines}-line context budget. Pass a bounded <={max_lines}-line slice or use "
-        f"`codemode_run` (`read()`, `outline()`, `rg()`, `lsp_symbols()`, `fts_index()`) to print only what you need.",
+        f"{max_lines}-line / {max_bytes // 1024}KB budget. Batch inspection in `codemode_run` "
+        f"(`read_many()`, `outline()`, `rg()`, `lsp_symbols()`, `fts_index()`) or pass a <={max_lines}-line slice.",
     )
 
 
@@ -342,15 +397,15 @@ def _check_shell(harness: str, args: dict[str, Any], cmd: str, mode: str) -> int
     if kind == "allow":
         return emit_allow()
 
-    if mode == "strict" or (mode == "hybrid" and kind == "deny_inspect"):
+    if mode == "enforce" or (mode == "hybrid" and kind == "deny_inspect"):
         return emit_deny(
             harness,
-            f"replmode-guard ({mode}): shell `{label}` blocked to save context tokens. "
-            f"Use `codemode_run` instead (`read_many()`, `outline()`, `rg()`, `files()`, `git()`, "
-            f"`sh()`, `lsp_symbols()`, `fts_search()`, `par()`) and print only the distilled result.",
+            f"replmode-guard ({mode}): shell `{label}` blocked — run it in `codemode_run` instead "
+            f"(`read_many()`, `outline()`, `rg()`, `files()`, `git()`, `fetch()`, `sh()`, `lsp_symbols()`, "
+            f"`fts_search()`, `par()`) and print only the distilled result. "
+            f"(Native shell is reserved strictly for daemons, builds/tests, and mutating git/infra.)",
         )
 
-    # Transparent zero-turn auto-convert (`hybrid` for general commands, `auto` for all non-allowlisted commands)
     exec_bin = _resolve_exec_bin()
     wrapped = f"{exec_bin} --b64 {encode_cmd_b64(cmd)}"
     return emit_rewrite_cmd(
@@ -374,8 +429,7 @@ def process_payload(
     if session_start or payload.get("hookEventName") == "SessionStart" or payload.get("hook_event_name") == "SessionStart":
         return emit_session_start(h)
 
-    if mode not in ("hybrid", "strict", "auto"):
-        mode = "hybrid"
+    norm_mode = _normalize_mode(mode)
 
     if h == "antigravity":
         tc = payload.get("toolCall") or {}
@@ -392,21 +446,25 @@ def process_payload(
     if tool_name in ("read_file", "view_file", "Read") or ("Path" in args) or ("file_path" in args and tool_name == "Read"):
         return _check_read(h, args, max_lines=max_lines, max_bytes=max_bytes)
 
-    # 2. Native search tools (`Grep` / `Glob` / `grep_search` / `find_by_name` / `list_dir`)
-    if tool_name in ("Grep", "Glob", "grep_search", "find_by_name", "list_dir"):
-        if mode in ("hybrid", "strict"):
+    # 2. Single-purpose wasteful native tools -> batch in `codemode_run`
+    if tool_name in NATIVE_REDIRECT_TOOLS:
+        if norm_mode in ("enforce", "hybrid"):
+            hint = (
+                "`fetch(url, index_as='docs')` + `fts_search()`"
+                if tool_name == "WebFetch"
+                else "`rg()`, `files()`, `outline()`, `lsp_symbols()`, `read_many()`"
+            )
             return emit_deny(
                 h,
-                f"replmode-guard ({mode}): `{tool_name}` blocked to prevent raw match floods. "
-                f"Use `codemode_run` (`rg()`, `files()`, `outline()`, `lsp_symbols()`, `fts_search()`) "
-                f"to filter in Python and print only the distilled matches.",
+                f"replmode-guard ({norm_mode}): `{tool_name}` blocked to avoid multi-turn token waste. "
+                f"Batch this in `codemode_run` using {hint} and print only what you need.",
             )
         return emit_allow()
 
     # 3. Shell tools (`run_command` / `Bash`)
     cmd = args.get("CommandLine") if h == "antigravity" else args.get("command")
     if isinstance(cmd, str) and cmd.strip():
-        return _check_shell(h, args, cmd, mode)
+        return _check_shell(h, args, cmd, norm_mode)
 
     return emit_allow()
 
@@ -414,10 +472,10 @@ def process_payload(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="replmode-guard",
-        description="Universal PreToolUse + SessionStart hook for Antigravity, Claude Code & Codex.",
+        description="Code-Mode-First PreToolUse + SessionStart hook for Antigravity, Claude Code & Codex.",
     )
     parser.add_argument("--harness", choices=("auto", "antigravity", "claude", "codex"), default="auto")
-    parser.add_argument("--mode", choices=("hybrid", "strict", "auto"), default=DEFAULT_MODE)
+    parser.add_argument("--mode", choices=("enforce", "strict", "hybrid", "auto"), default=DEFAULT_MODE)
     parser.add_argument("--session-start", action="store_true", help="Emit SessionStart routing prompt.")
     parser.add_argument("--max-lines", type=int, default=DEFAULT_MAX_LINES)
     parser.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES)

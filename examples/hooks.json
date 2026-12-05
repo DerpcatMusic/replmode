@@ -9,11 +9,11 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "read_file|view_file|grep_search|find_by_name|list_dir|run_command",
+        "matcher": "read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir|run_command",
         "hooks": [
           {
             "type": "command",
-            "command": "replmode-guard --harness antigravity --mode hybrid",
+            "command": "replmode-guard --harness antigravity --mode enforce",
             "timeout": 5
           }
         ]

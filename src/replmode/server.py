@@ -26,10 +26,12 @@ import atexit
 import collections
 import concurrent.futures
 import contextlib
+import csv
 import datetime
 import difflib
 import functools
 import glob as glob_mod
+import html.parser
 import importlib.machinery
 import importlib.util
 import io
@@ -43,6 +45,12 @@ import signal
 import sqlite3
 import statistics
 import subprocess
+import urllib.request
+
+try:
+    import tomllib
+except ImportError:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
 import sys
 import threading
 import time
@@ -71,7 +79,7 @@ def _default_config_path() -> Path:
 CONFIG_PATH = _default_config_path()
 SCHEMA_CACHE_ROOT = Path(os.environ.get("REPLMODE_SCHEMA_CACHE", str(Path.home() / ".gemini/antigravity/mcp")))
 RTK_ENFORCE_PATH = Path(os.environ.get("REPLMODE_RTK_ENFORCE", str(Path.home() / ".local/bin/rtk-enforce")))
-SERVER_VERSION = "4.1.0"
+SERVER_VERSION = "4.2.0"
 
 # Capture the real JSON-RPC wire stdout before any exec() redirects sys.stdout.
 _WIRE_OUT = sys.stdout
@@ -982,6 +990,62 @@ def _make_helpers(base_cwd: Path, timeout: float) -> dict[str, Any]:
         os.replace(tmp, p)
         return found if count <= 0 else count
 
+    class _HtmlTextExtractor(html.parser.HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self._skip = 0
+            self._parts: list[str] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if tag in ("script", "style", "noscript", "svg"):
+                self._skip += 1
+            elif tag in ("p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "section", "article"):
+                self._parts.append("\n")
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag in ("script", "style", "noscript", "svg") and self._skip > 0:
+                self._skip -= 1
+
+        def handle_data(self, data: str) -> None:
+            if self._skip == 0 and data:
+                self._parts.append(data)
+
+        def text(self) -> str:
+            raw_t = "".join(self._parts)
+            lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in raw_t.splitlines()]
+            return "\n".join(ln for ln in lines if ln)
+
+    def fetch(
+        url: str,
+        *,
+        index_as: str | None = None,
+        max_chars: int = 24_000,
+        timeout: float = 15.0,
+        raw: bool = False,
+        headers: dict[str, str] | None = None,
+    ) -> str:
+        """Fetch a URL, strip HTML cleanly, and auto-index large pages into FTS5."""
+        req_headers = {"User-Agent": f"replmode/{SERVER_VERSION}", **(headers or {})}
+        req = urllib.request.Request(url, headers=req_headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            body = resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
+        text = body
+        if not raw and ("html" in ctype or body.lstrip().startswith(("<!DOCTYPE", "<!doctype", "<html"))):
+            ext = _HtmlTextExtractor()
+            ext.feed(body)
+            text = ext.text()
+        if index_as:
+            _v4.FTS.index(index_as, text, replace=True)
+        elif len(text) > max_chars:
+            auto_src = f"url:{url[:80]}"
+            _v4.FTS.index(auto_src, text, replace=True)
+            return (
+                text[:max_chars]
+                + f"\n... [fetch truncated {len(text):,} -> {max_chars:,} chars; full text indexed in FTS5 as {auto_src!r}]"
+            )
+        return text[:max_chars] if len(text) > max_chars else text
+
     return {
         "read": read,
         "read_many": read_many,
@@ -991,6 +1055,7 @@ def _make_helpers(base_cwd: Path, timeout: float) -> dict[str, Any]:
         "rg": rg,
         "ctx": ctx,
         "files": files,
+        "fetch": fetch,
         "sh": sh,
         "sh_ok": sh_ok,
         "sh_par": sh_par,
@@ -1084,6 +1149,8 @@ def handle_run(args: dict[str, Any]) -> tuple[bool, str]:
         "tools": tools,
         "servers": sorted(CLIENTS),
         "json": json,
+        "csv": csv,
+        "tomllib": tomllib,
         "os": os,
         "re": re,
         "glob": glob_mod,
