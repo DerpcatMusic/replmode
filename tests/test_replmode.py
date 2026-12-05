@@ -146,6 +146,13 @@ class TestReplmodeMCP(unittest.TestCase):
                         self.assertIn("TokenCap", out_rs)
                         self.assertIn(" 1", out_rs)
 
+            # Verify child process writing directly to OS fd 1 cannot corrupt MCP JSON-RPC wire
+            out_fd1 = run(
+                f"subprocess.run([{sys.executable!r}, '-c', \"print('STRAY_FD1_NOISE')\"], check=True)\n"
+                "print('WIRE_STILL_CLEAN')"
+            )
+            self.assertEqual(out_fd1.strip(), "WIRE_STILL_CLEAN")
+
             # Stash write for cross-restart verification
             run("stash_set('test_restart_key', {'n': 350000}, ns='__unit__')\nprint('stashed')")
         finally:
