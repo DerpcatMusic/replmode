@@ -377,6 +377,93 @@ def bench_6_l3_post_compaction_recall(run: Any) -> dict[str, Any]:
         }
 
 
+def bench_7_hook_auto_convert() -> dict[str, Any]:
+    # Rogue agent emits a 180 KB shell output via native run_command; PreToolUse hook auto-converts via
+    # `overwrite` -> `replmode-exec` with ZERO wasted LLM turn, compresses inline context, and indexes into shared FTS5.
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(SRC)
+        env["REPLMODE_SHARED_FTS"] = str(tdp / "shared_fts.sqlite")
+        env["REPLMODE_STASH_DB"] = str(tdp / "stash.sqlite")
+
+        rogue_cmd = (
+            f"{sys.executable} -c "
+            "'for i in range(1800): print(f\"commit {i:04d} \" + (\"FIX_CACHE_CLIFF_35M_BUG\" if i == 912 else \"diffstat \" * 11))'"
+        )
+        # Measure baseline raw output
+        raw_out = subprocess.run([sys.executable, "-c", rogue_cmd.split("-c ", 1)[1].strip("'")], capture_output=True, text=True).stdout
+        raw_bytes = len(raw_out)
+
+        # 1. PreToolUse guard auto-converts command
+        t0 = time.perf_counter()
+        g = subprocess.run(
+            [sys.executable, "-m", "replmode", "guard", "--harness", "antigravity", "--mode", "hybrid"],
+            input=json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": rogue_cmd, "WaitMsBeforeAsync": 3000}}}),
+            capture_output=True, text=True, env=env, check=True,
+        )
+        guard_ms = (time.perf_counter() - t0) * 1000.0
+        rewritten = json.loads(g.stdout)["overwrite"]["CommandLine"]
+
+        # 2. Execute rewritten command (zero extra LLM turn!)
+        t1 = time.perf_counter()
+        e = subprocess.run(["bash", "-c", rewritten], capture_output=True, text=True, env=env, check=True)
+        exec_ms = (time.perf_counter() - t1) * 1000.0
+        assert "replmode-exec: compressed" in e.stdout
+        assert "FIX_CACHE_CLIFF_35M_BUG" not in e.stdout
+
+        # 3. Query shared FTS5 immediately from replmode-mcp
+        p, rpc, run = _spawn_with_env(env)
+        try:
+            rpc("initialize", {"protocolVersion": "2024-11-05"})
+            q_out, q_ms = run("h = fts_search('FIX_CACHE_CLIFF_35M_BUG', limit=1, snippet_chars=160); print(h[0]['snippet'])")
+            assert "FIX_CACHE_CLIFF_35M_BUG" in q_out
+        finally:
+            _close(p)
+
+        repl_bytes = len(e.stdout) + len(q_out)
+        return {
+            "name": "7. Rogue Shell Auto-Convert Hook (180 KB stdout -> shared FTS5, 0 wasted turns)",
+            "baseline_bytes": raw_bytes,
+            "replmode_bytes": repl_bytes,
+            "baseline_tokens": _tok(raw_bytes),
+            "replmode_tokens": _tok(repl_bytes),
+            "reduction_pct": round((1 - repl_bytes / raw_bytes) * 100, 2),
+            "guard_ms": round(guard_ms, 1),
+            "exec_index_ms": round(exec_ms, 1),
+            "query_ms": round(q_ms, 1),
+            "latency_ms": round(guard_ms + exec_ms, 1),
+            "baseline_round_trips": 1,
+            "replmode_round_trips": 1,
+            "verified": True,
+        }
+
+
+def _spawn_with_env(env: dict[str, str]) -> tuple[subprocess.Popen[str], Any, Any]:
+    p = subprocess.Popen(
+        [sys.executable, "-m", "replmode", "mcp"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, env=env,
+    )
+    seq = [0]
+
+    def rpc(method: str, params: dict[str, Any] | None = None) -> tuple[dict[str, Any], float]:
+        seq[0] += 1
+        t0 = time.perf_counter()
+        assert p.stdin and p.stdout
+        p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": seq[0], "method": method, "params": params or {}}) + "\n")
+        p.stdin.flush()
+        resp = json.loads(p.stdout.readline())
+        return resp, (time.perf_counter() - t0) * 1000.0
+
+    def run(code: str, **kw: Any) -> tuple[str, float]:
+        resp, dt = rpc("tools/call", {"name": "codemode_run", "arguments": {"code": code, **kw}})
+        assert not resp["result"]["isError"], resp["result"]["content"][0]["text"]
+        return resp["result"]["content"][0]["text"], dt
+
+    return p, rpc, run
+
+
 def main() -> int:
     results = [bench_1_startup_and_schema()]
     p, rpc, run = _spawn()
@@ -389,6 +476,7 @@ def main() -> int:
         results.append(bench_6_l3_post_compaction_recall(run))
     finally:
         _close(p)
+    results.append(bench_7_hook_auto_convert())
 
     out_path = ROOT / "bench" / "results.json"
     out_path.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")

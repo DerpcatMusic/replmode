@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "feat/*"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  test-and-bench:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run strict unit & E2E tests (-W error)
+        run: python3 -W error -m unittest discover -s tests -v
+      - name: Verify CLI & packaging
+        run: |
+          pip install --no-deps .
+          replmode --version
+          replmode doctor
+      - name: Run reproducible benchmark suite (Python 3.12)
+        if: matrix.python-version == '3.12'
+        run: python3 bench/run_bench.py

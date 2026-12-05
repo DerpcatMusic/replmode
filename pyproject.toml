@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "replmode"
-version = "4.0.0"
-description = "Zero-dependency 2-tool MCP server fusing Persistent Python REPL (RLM L2), Lossless L3 History & Stash, Hybrid FTS5 (Porter BM25 + Trigram RRF), Lazy Persistent LSP, and MCP Proxying."
+version = "4.1.0"
+description = "Stop burning Google Antigravity, Claude Code & Codex quota: 2-tool Persistent Python REPL + Hybrid FTS5 + Lazy LSP MCP server with universal PreToolUse enforcement hooks."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
 authors = [{ name = "DerpcatMusic" }]
-keywords = ["mcp", "codemode", "rlm", "repl", "fts5", "lsp", "llm", "agent", "token-efficiency"]
+keywords = ["antigravity", "google-antigravity", "claude-code", "codex", "mcp", "codemode", "rlm", "repl", "fts5", "lsp", "llm", "agent", "token-efficiency"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -25,8 +25,10 @@ classifiers = [
 dependencies = []
 
 [project.scripts]
-replmode = "replmode.server:main"
+replmode = "replmode.cli:main"
 replmode-mcp = "replmode.server:main"
+replmode-guard = "replmode.guard:main"
+replmode-exec = "replmode.exec_wrap:main"
 replmode-cache-guard = "replmode.cache_guard:main"
 replmode-idle-compactor = "replmode.idle_compactor:main"
 

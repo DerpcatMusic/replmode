@@ -98,27 +98,37 @@ def _sanitize_trigram_query(query: str) -> str:
 
 
 class FtsEngine:
-    """In-memory hybrid Porter BM25 + Trigram FTS5 index with Reciprocal Rank Fusion."""
+    """Hybrid Porter BM25 + Trigram FTS5 index with Reciprocal Rank Fusion.
 
-    def __init__(self) -> None:
+    Supports both in-memory (`db_path=None`) and cross-process WAL SQLite (`db_path=Path`).
+    """
+
+    def __init__(self, db_path: Path | None = None) -> None:
+        self._db_path = db_path
         self._lock = threading.RLock()
         self._con: sqlite3.Connection | None = None
         self._has_trigram = False
 
     def _conn(self) -> sqlite3.Connection:
         if self._con is None:
-            con = sqlite3.connect(":memory:", check_same_thread=False)
+            if self._db_path is not None:
+                self._db_path.parent.mkdir(parents=True, exist_ok=True)
+                con = sqlite3.connect(str(self._db_path), timeout=5.0, check_same_thread=False)
+                con.execute("PRAGMA journal_mode=WAL")
+                con.execute("PRAGMA synchronous=NORMAL")
+            else:
+                con = sqlite3.connect(":memory:", check_same_thread=False)
             con.executescript(
                 """
-                CREATE TABLE chunks (
+                CREATE TABLE IF NOT EXISTS chunks (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     source TEXT NOT NULL,
                     start_line INTEGER NOT NULL,
                     end_line INTEGER NOT NULL,
                     content TEXT NOT NULL
                 );
-                CREATE INDEX idx_chunks_source ON chunks(source);
-                CREATE VIRTUAL TABLE fts_porter USING fts5(
+                CREATE INDEX IF NOT EXISTS idx_chunks_source ON chunks(source);
+                CREATE VIRTUAL TABLE IF NOT EXISTS fts_porter USING fts5(
                     content, content='chunks', content_rowid='id',
                     tokenize='porter unicode61'
                 );
@@ -127,7 +137,7 @@ class FtsEngine:
             try:
                 con.execute(
                     """
-                    CREATE VIRTUAL TABLE fts_trigram USING fts5(
+                    CREATE VIRTUAL TABLE IF NOT EXISTS fts_trigram USING fts5(
                         content, content='chunks', content_rowid='id',
                         tokenize='trigram'
                     )
@@ -136,8 +146,33 @@ class FtsEngine:
                 self._has_trigram = True
             except sqlite3.OperationalError:
                 self._has_trigram = False
+            con.commit()
             self._con = con
         return self._con
+
+    def close(self) -> None:
+        with self._lock:
+            if self._con is not None:
+                with contextlib.suppress(Exception):
+                    self._con.close()
+                self._con = None
+
+    def prune_sources(self, prefix: str, *, keep: int = 40) -> int:
+        """Keep at most `keep` most-recent sources starting with `prefix`."""
+        with self._lock:
+            con = self._conn()
+            rows = con.execute(
+                "SELECT source, MAX(id) AS max_id FROM chunks WHERE source LIKE ? "
+                "GROUP BY source ORDER BY max_id DESC",
+                (f"{prefix}%",),
+            ).fetchall()
+            if len(rows) <= keep:
+                return 0
+            dropped = 0
+            for src, _ in rows[keep:]:
+                dropped += self._delete_source_locked(con, src)
+            con.commit()
+            return dropped
 
     def index(self, source: str, text: str, *, replace: bool = True, max_chars: int = 900) -> dict[str, Any]:
         chunks = _chunk_text(text, max_chars=max_chars)
@@ -305,11 +340,22 @@ def _extract_best_snippet(body: str, terms: list[str], max_chars: int) -> str:
 # =============================================================================
 
 
+def shared_fts_path() -> Path:
+    env = os.environ.get("REPLMODE_SHARED_FTS")
+    if env:
+        return Path(os.path.expanduser(env))
+    return Path.home() / ".cache/replmode/shared_fts.sqlite"
+
+
 class StashStore:
     """WAL-mode SQLite KV store surviving /compact and MCP server restarts."""
 
     def __init__(self, path: Path | None = None) -> None:
-        self._path = path or (Path.home() / ".cache/replmode/stash.sqlite")
+        if path is not None:
+            self._path = path
+        else:
+            env = os.environ.get("REPLMODE_STASH_DB")
+            self._path = Path(os.path.expanduser(env)) if env else (Path.home() / ".cache/replmode/stash.sqlite")
         self._lock = threading.RLock()
         self._inited = False
 
@@ -1247,13 +1293,50 @@ def make_v4_helpers(
     def fts_search(
         query: str, *, source: str | None = None, limit: int = 8, snippet_chars: int = 380
     ) -> list[dict[str, Any]]:
-        return FTS.search(query, source=source, limit=limit, snippet_chars=snippet_chars)
+        hits = FTS.search(query, source=source, limit=limit, snippet_chars=snippet_chars)
+        sf_path = shared_fts_path()
+        if sf_path.is_file():
+            shared = FtsEngine(db_path=sf_path)
+            try:
+                shits = shared.search(query, source=source, limit=limit, snippet_chars=snippet_chars)
+            finally:
+                shared.close()
+            if shits:
+                seen = {(h["source"], h["lines"]) for h in hits}
+                for h in shits:
+                    key = (h["source"], h["lines"])
+                    if key not in seen:
+                        hits.append(h)
+                        seen.add(key)
+                hits.sort(key=lambda h: h["score"], reverse=True)
+                hits = hits[:limit]
+        return hits
 
     def fts_sources() -> list[dict[str, Any]]:
-        return FTS.sources()
+        out = FTS.sources()
+        sf_path = shared_fts_path()
+        if sf_path.is_file():
+            shared = FtsEngine(db_path=sf_path)
+            try:
+                ss = shared.sources()
+            finally:
+                shared.close()
+            known = {s["source"] for s in out}
+            for item in ss:
+                if item["source"] not in known:
+                    out.append(item)
+        return out
 
     def fts_clear(source: str | None = None) -> int:
-        return FTS.clear(source)
+        removed = FTS.clear(source)
+        sf_path = shared_fts_path()
+        if sf_path.is_file() and (source is None or source.startswith("cmd:")):
+            shared = FtsEngine(db_path=sf_path)
+            try:
+                removed += shared.clear(source)
+            finally:
+                shared.close()
+        return removed
 
     def stash_set(key: str, value: Any, *, ns: str = "default") -> dict[str, Any]:
         return STASH.set(key, value, ns=ns)

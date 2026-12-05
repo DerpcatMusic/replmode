@@ -1,130 +1,245 @@
+<div align="center">
+
 # replmode
 
-**Zero-dependency 2-tool MCP server fusing Persistent Python REPL (RLM L2), Lossless L3 History & Durable Stash, Hybrid SQLite FTS5 (Porter BM25 + Trigram RRF), Lazy Persistent LSP (`rust-analyzer`, `clangd`, `pyright`, `tsserver`, `gopls`), Atomic Multi-File Patching, and Backend MCP Proxying — in ~741 schema tokens.**
+### Stop burning Google Antigravity quota.
+**Cut coding-agent context bloat by 94%–99.98% in 2 MCP tools, 0 dependencies, and 1 command.**
 
-Instead of bolting 4 separate MCP servers (`rlm-tools` + `context-mode` + `serena` + a Code Mode proxy = ~70 tools / ~12,600 schema tokens / 4 idle daemons) onto your coding agent, **`replmode`** fuses all four architectures into **one stdlib-only Python process** exposing **two tools** (`codemode_search` and `codemode_run`), plus optional hot-cache guard & safe idle pre-expiry compaction utilities.
+*Built specifically for **Google Antigravity** (CLI, IDE & App) — and works out-of-the-box on **Claude Code** and **OpenAI Codex**.*
 
-![replmode benchmark results](docs/benchmarks.svg)
+[![CI](https://github.com/DerpcatMusic/replmode/actions/workflows/ci.yml/badge.svg)](https://github.com/DerpcatMusic/replmode/actions/workflows/ci.yml)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776ab?style=flat)
+![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20(stdlib%20only)-10b981?style=flat)
+![2 MCP Tools](https://img.shields.io/badge/MCP%20schema-2%20tools%20%C2%B7%20741%20tok-38bdf8?style=flat)
+![License: MIT](https://img.shields.io/badge/license-MIT-a78bfa?style=flat)
 
----
-
-## Measured Proof (Reproducible Locally)
-
-Run `python3 bench/run_bench.py` on your own machine to reproduce every number below (`bench/results.json`):
-
-| # | Problem Solved | Baseline | `replmode` | Token Reduction | Measured Latency |
-|---|---|---:|---:|---:|---:|
-| **1** | **MCP Schema Bloat** (2 tools vs 4-server 70-tool stack) | `12,600 tok` | **`741 tok`** | **−94.1%** | **33.5 ms** cold start (median of 8) |
-| **2** | **200-File / 1.3 MB Repo Audit** (all 3 planted bugs, 100% recall) | `287,590 tok` | **`60 tok`** | **−99.98%** | **77.6 ms** (1 call vs 200 reads) |
-| **3** | **300 KB Log & Docs Flood** (Hybrid Porter BM25 + Trigram RRF) | `72,598 tok` | **`72 tok`** | **−99.90%** | **11.4 ms** index · **0.21 ms** query |
-| **4** | **3-Turn Analysis + Truncation Loss** (Persistent L2 REPL + `_LAST_OUT`) | `119,432 tok` | **`326 tok`** | **−99.73%** | **0.5 ms** overflow recovery · **0.3 ms** warm var |
-| **5** | **Semantic Refactor vs Grep Noise** (`clangd` + `rust-analyzer`, 122 false hits → 2 true) | `1,652 tok` | **`25 tok`** | **−98.50%** | **8.2 ms** `rust-analyzer` · **17.9 ms** `clangd` |
-| **6** | **Post-Compaction Amnesia** (400 KB / 250-step L3 JSONL recall) | `99,990 tok` | **`39 tok`** | **−99.96%** | **0.7 ms** (0% L1 context reload) |
-
-### Every Problem Verified by Automated Tests (`tests/test_replmode.py`)
-- **Zero-dependency cold start:** Python 3.10+ stdlib only (`sqlite3` with FTS5 + `trigram`, `concurrent.futures`, `ast`, `difflib`).
-- **Dual-mode `ShResult`:** Eliminates the #1 agent Code Mode footgun — `sh("cmd")` works **both** as a `str` (`sh("cmd").splitlines()`) **and** unpacks as `rc, out = sh("cmd")` (plus `.rc`, `.ok`, `.out`), with automatic LRU-cached `rtk rewrite` compression when [RTK](https://github.com/rtk-ai/rtk) is installed.
-- **RLM Prompt-as-a-Variable (`_LAST_OUT` + Auto-FTS5):** When stdout exceeds `max_output_chars` (`9,000` default, staying under harness disk-offload caps), the head (70%) + tail (25%) return inline while the **complete untruncated output** is saved in `_LAST_OUT` and auto-indexed into FTS5 `source='_last_out'`. Zero re-runs, zero lost middle lines.
-- **Atomic `patch_many` rollback:** All targets across all files are validated before writing a single byte; a bad target on file #2 leaves file #1 100% untouched.
-- **Zero leaked LSP processes:** Language servers spawn lazily on first `lsp_*` call (0 RAM/CPU otherwise), handle server-to-client `workspace/configuration` requests without deadlocking, drain stderr on a bounded ring buffer, auto-reap after 15 min idle, and tear down process groups cleanly on `atexit`/`SIGTERM`.
-- **Cache-safe `PreInvocation` hook & working-program-safe idle compactor:**
-  - `replmode-cache-guard` returns `{}` (zero prefix mutation) on normal turns, alerting only once at `350k`/`450k`/`550k`, on broken-cache streaks (`≥2` consecutive `cache_read_tokens == 0` or rolling 8-call hit `<75%`), or `≥35m` idle resumes.
-  - `replmode-idle-compactor` compacts idle `≥350k` threads strictly inside the `22–34 min` hot plateau before Gemini's empirical 35-minute cache eviction cliff, refusing to touch active runs, running commands/tools, active subagents, pending merges, active swarms, mid-turn transcripts, broken caches, or cold threads past 34 min.
+</div>
 
 ---
 
-## Architecture: 5 Layers in 2 Tools
+## Why I built this
 
-```text
-┌─────────────────────────────────────────────────────────────────────────┐
-│  Agent (Antigravity / Claude Code / Codex / OpenCode)                   │
-│  MCP Schema Surface: ONLY 2 tools (codemode_search + codemode_run)      │
-└───────────────────────────────┬─────────────────────────────────────────┘
-                                │ JSON-RPC 2.0 (stdio, ~33 ms cold start)
-┌───────────────────────────────▼─────────────────────────────────────────┐
-│  replmode-mcp (single Python 3 stdlib process)                          │
-│                                                                         │
-│  [L2] Persistent Python REPL  ── named sessions, whos(), drop(),        │
-│       (Prime Agent / RLM)        _LAST_OUT auto-overflow + FTS5 index   │
-│                                                                         │
-│  [L3] Lossless History & Stash ── history_search/step/stats (JSONL),    │
-│       (Survives /compact)        WAL SQLite stash_set/get/list          │
-│                                                                         │
-│  [FTS] Hybrid SQLite FTS5     ── Porter BM25 (AND+OR) + Trigram RRF     │
-│        (context-mode)            heading/block chunker, 0.21 ms query   │
-│                                                                         │
-│  [LSP] Lazy Persistent LSP    ── rust-analyzer, clangd, pyright,        │
-│        (Serena v2.1 style)       tsserver, gopls (0 RAM until called)   │
-│                                                                         │
-│  [I/O] Parallel Local + MCP   ── read_many, outline, rg, ctx, sh(+RTK), │
-│        (Code Mode Proxy)         patch_many (atomic), par/pmap, mcp.*   │
-└─────────────────────────────────────────────────────────────────────────┘
-```
+I built **`replmode`** after watching **Google Antigravity** burn through quota on routine coding sessions:
+
+- **40 sequential `read_file` & `run_command` calls** dumping 200–300 KB of raw source and logs into prompt history
+- **12,600+ schema tokens burned on every single turn** from stacking separate MCP servers (REPL + FTS5 + LSP + proxies)
+- **Post-`/compact` amnesia** forcing the model to re-read files and rediscover decisions it already made
+- **Agents ignoring system prompts** and firing huge raw shell commands anyway
+
+**`replmode`** replaces the entire 4-server stack with **one stdlib-only Python process** exposing **just 2 MCP tools (`codemode_search` + `codemode_run`)** — **plus universal `PreToolUse` hooks** that enforce it automatically and auto-compress rogue shell output into shared FTS5 with **zero wasted turns**.
+
+![replmode v4.1.0 benchmark results](docs/benchmarks.svg)
 
 ---
 
-## Quick Start
-
-### Install (zero dependencies)
+## Install in 10 seconds
 
 ```bash
-# With uv (recommended)
+# 1. Install (Python 3.10+, zero third-party dependencies)
 uv tool install git+https://github.com/DerpcatMusic/replmode.git
 
-# Or pip / pipx
-pip install git+https://github.com/DerpcatMusic/replmode.git
+# 2. Wire MCP + PreToolUse/SessionStart enforcement hooks automatically
+replmode install antigravity          # Google Antigravity (CLI, App, IDE + T3 Code profiles)
+# Also supported:
+# replmode install claude             # Claude Code (~/.claude.json + ~/.claude/settings.json)
+# replmode install codex              # OpenAI Codex (~/.codex/config.toml + ~/.codex/hooks.json)
+# replmode install all                # Auto-detect and wire every installed agent
+
+# 3. Verify everything is wired
+replmode doctor
 ```
 
-### Register in your agent's MCP config
+<details>
+<summary>Alternative install (<code>pip</code> / <code>pipx</code>) or clean uninstall</summary>
 
-Works in **Google Antigravity**, **Claude Code**, **OpenAI Codex**, **T3 Code**, and **OpenCode**:
+```bash
+pipx install git+https://github.com/DerpcatMusic/replmode.git
+# or: pip install git+https://github.com/DerpcatMusic/replmode.git
+
+# Cleanly remove replmode MCP + hook entries (preserves all your other hooks/servers):
+replmode uninstall all
+```
+
+</details>
+
+---
+
+## What you get (all in 2 MCP tools · 741 schema tokens)
+
+| Layer | What it does | Why it saves quota |
+|---|---|---|
+| **L2 Persistent Python REPL** *(Prime Agent / RLM)* | Variables survive across turns (`session="default"`). Overflow stdout auto-saves to `_LAST_OUT` + FTS5. | Filter 200 files in Python and print 5 lines. Never re-run a truncated command. |
+| **Hybrid SQLite FTS5** *(`context-mode`)* | Heading/block chunking + Porter BM25 fused with `trigram` exact-identifier match via RRF. | Search 300 KB of logs or docs in **0.28 ms** for **72 tokens**. |
+| **Lazy Persistent LSP** *(Serena v2.1)* | `rust-analyzer`, `clangd`, `pyright`, `tsserver`, `gopls`. 0 RAM until called; auto-reaps after 15 min. | Real AST definitions & references (**122 false grep hits → 2 true**) in **9 ms**. |
+| **Lossless L3 History & Stash** *(Survives `/compact`)* | Search raw uncompacted `transcript.jsonl` (`history_search`/`step`) + WAL SQLite `stash_set`/`get`. | Recover exact pre-compaction decisions in **0.7 ms** without reloading context. |
+| **Universal `PreToolUse` Hooks** *(`replmode-guard` + `replmode-exec`)* | Blocks unbounded reads/greps **and** auto-converts rogue shell commands via `overwrite`/`updatedInput`. | Stops context floods even when the model ignores instructions — **0 wasted turns**. |
+| **Antigravity Cache Guard & Safe Idle Compactor** | Zero-mutation `PreInvocation` cache alarm + safe pre-expiry compaction before Gemini's 35m cliff. | Prevents silent cold-cache burns without ever interrupting working builds or subagents. |
+
+---
+
+## Why hooks matter: Enforcement + Zero-Turn Auto-Convert
+
+Prompting an agent *"please use Code Mode"* fails ~30% of the time in long sessions. Blindly blocking *every* shell command breaks builds, tests, and background daemons.
+
+**`replmode-guard`** solves both using **merit-based 3-bucket routing** across **Antigravity (`overwrite`)**, **Claude Code (`updatedInput`)**, and **Codex (`updatedInput`)**:
+
+```text
+Agent tool call (run_command / Bash / read_file / Read / Grep / Glob)
+   │
+   ├─► 1. Builds, tests, daemons, mutating git, media, <=250-line reads
+   │      └─► ALLOW untouched (stays native + streams / backgrounds normally)
+   │
+   ├─► 2. Huge >250-line reads, Grep/Glob, cat/rg/find/nl/head/tail
+   │      └─► DENY + crisp redirect ─► agent batches in `codemode_run` (REPL / FTS5 / LSP)
+   │
+   └─► 3. General shell commands (git log/diff/show, curl, jq, pipes, python -c, etc.)
+          └─► AUTO-CONVERT via `overwrite` / `updatedInput` ─► `replmode-exec --b64 <cmd>`
+                 ├─ small output  ──► passes through verbatim (0 overhead, 0 extra turn)
+                 └─ large output  ──► auto-indexes into shared SQLite FTS5 + stash!
+                                      inline context gets compact head/tail + 1-line query hint
+```
+
+Pick your enforcement strictness at install time (`--mode`):
+
+| Mode | Unbounded reads / `Grep` / `cat` / `rg` | General shell (`git log`, `curl`, pipes…) | Builds / tests / daemons | Best for |
+|---|---|---|---|---|
+| **`hybrid`** *(default)* | Deny → redirect to `codemode_run` | **Auto-convert** via `replmode-exec` (0 extra turn) | Allow native | Best balance of speed + savings |
+| **`strict`** | Deny → redirect to `codemode_run` | Deny → redirect to `codemode_run` | Allow native | Maximum REPL/LSP discipline |
+| **`auto`** | Deny huge reads; auto-convert shell | **Auto-convert** via `replmode-exec` (0 extra turn) | Allow native | Zero shell denials |
+
+```bash
+replmode install antigravity --mode hybrid   # or --mode strict | --mode auto
+```
+
+---
+
+## Measured Proof (reproduce locally)
+
+Run `python3 bench/run_bench.py` on your own machine (`bench/results.json`):
+
+| # | Workload | Baseline | `replmode` | Saved | Latency |
+|---|---|---:|---:|---:|---:|
+| **1** | **MCP Schema Tax** (2 tools vs 70-tool 4-server stack) | `12,600 tok` | **`741 tok`** | **−94.1%** | **34.4 ms** cold start |
+| **2** | **200-File / 1.3 MB Repo Audit** (3/3 planted bugs, 1 call) | `287,590 tok` | **`60 tok`** | **−99.98%** | **80.4 ms** |
+| **3** | **300 KB Log & Docs Flood** (Porter BM25 + Trigram RRF) | `72,598 tok` | **`72 tok`** | **−99.9%** | **11.5 ms** idx · **0.28 ms** query |
+| **4** | **3-Turn Persistent L2 REPL + `_LAST_OUT`** | `119,432 tok` | **`326 tok`** | **−99.7%** | **0.5 ms** overflow · **0.4 ms** warm var |
+| **5** | **Lazy Persistent LSP vs Grep** (122 false hits → 2 true) | `1,652 tok` | **`25 tok`** | **−98.5%** | **9.0 ms** `rust-analyzer` · **18.6 ms** `clangd` |
+| **6** | **Post-`/compact` Lossless L3 Recall** (400 KB / 250 steps) | `99,990 tok` | **`39 tok`** | **−99.96%** | **0.7 ms** |
+| **7** | **Rogue Shell Auto-Convert Hook** (180 KB stdout, 0 wasted turns) | `50,381 tok` | **`852 tok`** | **−98.3%** | **39.7 ms** hook · **1.9 ms** FTS query |
+
+---
+
+## Built for Antigravity, works everywhere
+
+| Feature | Google Antigravity | Claude Code | OpenAI Codex |
+|---|:---:|:---:|:---:|
+| 1-command installer (`replmode install <target>`) | Native + IDE + T3 profiles | `~/.claude.json` + `settings.json` | `~/.codex/config.toml` + `hooks.json` |
+| 2-tool MCP (`codemode_search` + `codemode_run`) | Yes | Yes | Yes |
+| `PreToolUse` deny + `overwrite`/`updatedInput` auto-convert | Yes | Yes | Yes |
+| `SessionStart` routing injection | Yes (`injectSteps`) | Yes (`additionalContext`) | Yes (`additionalContext`) |
+| Auto-FTS5 shared bridge (`replmode-exec` → `fts_search`) | Yes | Yes | Yes |
+| Lossless L3 `history_search` post-`/compact` | Yes (`transcript.jsonl`) | Stash L3 | Stash L3 |
+| `PreInvocation` cache guard + safe 22–34m idle compactor | Yes (`--with-cache-guard`) | Native Claude idle compact | Native Codex compact |
+
+---
+
+## Quick Reference & Advanced Configuration
+
+<details>
+<summary><b>Built-in Python helpers inside <code>codemode_run</code></b></summary>
+
+```python
+# Files & Search
+read(path, start=1, end=None, max_chars=24000)
+read_many(paths, start=1, end=None, max_chars_each=8000)
+outline(path, max_items=120)
+rg(pattern, path=".", glob=None, max_hits=100, ignore_case=False)
+ctx(path, line, before=8, after=12)
+files(path=".", glob=None, max_files=500)
+
+# Atomic Edits & Shell (dual-mode ShResult: str AND `rc, out = sh(...)` + auto RTK)
+edit(path, old, new, count=1)
+patch_many([(path, old, new), ...])          # atomic validate-all-before-write
+sh(cmd, cwd=None, timeout=None, check=False) # supports .rc, .ok, .out, or str methods
+git(*args)
+
+# Concurrency
+par(fn1, fn2, ...) / par(a=fn1, b=fn2)
+pmap(fn, items, max_workers=8)
+
+# L2 Persistent REPL
+whos() / drop("var1", "var2") / reset_repl()
+_LAST_OUT                                    # full untruncated stdout on overflow
+
+# Hybrid SQLite FTS5 (in-memory + shared `replmode-exec` captures)
+fts_index(source, text) / fts_index_files(paths_or_dir, glob_pat=None)
+fts_search(query, source=None, limit=8, snippet_chars=380)
+fts_sources() / fts_clear(source=None)
+
+# L3 Durable Stash & Lossless Transcript History (survives /compact)
+stash_set(key, value, ns="default") / stash_get(key, default=None, ns="default")
+stash_list(ns="default") / stash_del(key, ns="default")
+history_find(conv_id=None) / history_search(query, conv_id=None, limit=8)
+history_step(step_index, conv_id=None) / history_stats(conv_id=None)
+
+# Lazy Persistent LSP (rust-analyzer, clangd, basedpyright/pyright, tsserver, gopls)
+lsp_symbols(path_or_query) / lsp_def(path, line, col=1)
+lsp_refs(path, line, col=1) / lsp_hover(path, line, col=1)
+lsp_diag(path) / lsp_status() / lsp_stop(root=None)
+
+# Backend MCP Proxying (0 extra tool schemas!)
+mcp.<server>.<tool>(**kwargs)
+```
+
+</details>
+
+<details>
+<summary><b>Proxying extra MCP servers with zero schema bloat</b></summary>
+
+Create `~/.config/replmode/servers.json` (see [`examples/servers.example.json`](examples/servers.example.json)):
 
 ```json
 {
-  "mcpServers": {
-    "replmode": {
-      "command": "replmode-mcp",
-      "args": []
-    }
+  "servers": {
+    "github": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"] },
+    "postgres": { "command": "uvx", "args": ["mcp-server-postgres", "postgresql://..."] }
   }
 }
 ```
 
-*(Optional)* Proxy heavy external MCP servers (GitHub, Linear, Postgres, etc.) behind `replmode` so their schemas never bloat your prompt — copy [`examples/servers.example.json`](examples/servers.example.json) to `~/.config/replmode/servers.json` and call them via `mcp.github.<tool>(...)` or discover schemas with `codemode_search`.
+Discover tools on demand with `codemode_search`, then call them in parallel inside `codemode_run` via `par(a=lambda: mcp.github.list_issues(...), b=lambda: mcp.postgres.query(...))` — still **only 2 MCP tools** in your agent's prompt!
 
----
+</details>
 
-## Built-in Helpers Inside `codemode_run`
+<details>
+<summary><b>Antigravity Cache Guard & Safe Pre-Expiry Idle Compactor</b></summary>
 
-| Category | Helpers |
-|---|---|
-| **Persistent REPL (L2)** | Variables & functions persist across calls (`session="default"`, `reset=False`); `whos()`, `drop(*names)`, `reset_repl()`, `_LAST_OUT` |
-| **Hybrid FTS5 Search** | `fts_index(src, text)`, `fts_index_files(dir_or_paths, glob_pat=None)`, `fts_search(q, source=None, limit=8)`, `fts_sources()`, `fts_clear(src=None)` |
-| **Lossless L3 History** | `history_find(conv_id=None)`, `history_stats()`, `history_search(q, full=False, limit=10)`, `history_step(n, full=True)` |
-| **Durable L3 Stash** | `stash_set(key, val, ns="default")`, `stash_get(key, default=None)`, `stash_list()`, `stash_del(key)` |
-| **Lazy Persistent LSP** | `lsp_symbols(path_or_query)`, `lsp_def(path, line, col)`, `lsp_refs(path, line, col)`, `lsp_hover(path, line, col)`, `lsp_diag(path)`, `lsp_status()`, `lsp_stop()` |
-| **Fast Local I/O & Edits** | `read`, `read_many`, `head`, `tail`, `outline` (AST/regex `.rs/.py/.ts/.go/.c/.md`), `rg`, `ctx`, `files`, `edit`, `write`, `patch`, `patch_many` (atomic rollback), `diff`, `table`, `stat_cache` |
-| **Shell, Git & Concurrency** | `sh` (`ShResult` + optional RTK rewrite), `sh_ok`, `sh_par`, `git`, `par(*fns, **named)`, `pmap(fn, items)`, `MEM` |
-| **Backend MCP Proxy** | `mcp.<server>.<tool>(**kwargs)`, `call(server, tool, **kwargs)`, `tools(server, query="")`, `servers` |
-
-Pre-imported in every session: `os`, `re`, `glob`, `json`, `sqlite3`, `datetime`, `time`, `math`, `statistics`, `difflib`, `subprocess`, `itertools`, `collections`, `Counter`, `defaultdict`, `Path`, `CWD`.
-
----
-
-## When NOT to Use Code Mode
-Empirical studies show **~71% of single-step local edits** wrap just one tool call when Code Mode is forced unconditionally. Best practice:
-- Use native `read_file` / `edit_file` for **1–2 small files (`≤250` lines)**.
-- Route **multi-file audits, fan-out loops, large log/doc dumps, cross-file atomic refactors, LSP symbol navigation, and multi-MCP pipelines** into `replmode`.
-
----
-
-## Running Tests & Benchmarks
+Pass `--with-cache-guard` during install to wire the zero-mutation `PreInvocation` cache alarm:
 
 ```bash
-python3 -m unittest discover -s tests -v
+replmode install antigravity --with-cache-guard
+```
+
+- Returns `{}` on healthy turns (zero prompt-prefix mutation).
+- Alerts once at `350k` / `450k` / `550k` tokens, on broken-cache streaks (`>=2` consecutive `cache_read_tokens == 0`), or `>=35m` idle resumes.
+- `replmode-idle-compactor --dry-run` safely compacts idle `>=350k` threads strictly inside Gemini's `22–34 min` hot plateau (before the empirical 35m eviction cliff) while refusing to interrupt active runs, running commands, subagents, swarms, or cold threads.
+
+</details>
+
+<details>
+<summary><b>Run tests & benchmarks locally</b></summary>
+
+```bash
+git clone https://github.com/DerpcatMusic/replmode.git
+cd replmode
+python3 -W error -m unittest discover -s tests -v
 python3 bench/run_bench.py
 ```
 
+</details>
+
+---
+
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [`LICENSE`](LICENSE).

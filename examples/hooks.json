@@ -1,5 +1,26 @@
 {
-  "cache-guard": {
+  "replmode-guard": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "replmode-guard --harness antigravity --session-start",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "read_file|view_file|grep_search|find_by_name|list_dir|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "replmode-guard --harness antigravity --mode hybrid",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "replmode-cache-guard": {
     "PreInvocation": [
       {
         "type": "command",

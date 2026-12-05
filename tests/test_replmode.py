@@ -60,7 +60,7 @@ class TestReplmodeMCP(unittest.TestCase):
         try:
             init = rpc("initialize", {"protocolVersion": "2024-11-05"})
             self.assertEqual(init["result"]["serverInfo"]["name"], "replmode")
-            self.assertEqual(init["result"]["serverInfo"]["version"], "4.0.0")
+            self.assertEqual(init["result"]["serverInfo"]["version"], "4.1.0")
             tools = rpc("tools/list")["result"]["tools"]
             self.assertEqual([t["name"] for t in tools], ["codemode_search", "codemode_run"])
 
@@ -294,6 +294,225 @@ class TestCacheGuardAndIdleCompactor(unittest.TestCase):
             srv.close()
             self.assertEqual(rc_b, 2)
             self.assertEqual(rc_i, 0)
+
+
+class TestGuardExecAndInstaller(unittest.TestCase):
+    def _run_guard(self, payload: dict, *args: str, env_extra: dict | None = None) -> tuple[int, str]:
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(SRC)
+        if env_extra:
+            env.update(env_extra)
+        r = subprocess.run(
+            [sys.executable, "-m", "replmode", "guard", *args],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+        )
+        return r.returncode, r.stdout.strip()
+
+    def test_guard_modes_and_harnesses(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            big_file = Path(td) / "huge.py"
+            big_file.write_text("\n".join(f"x_{i} = {i}" for i in range(400)) + "\n")
+            img_file = Path(td) / "diagram.png"
+            img_file.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 50000)
+
+            # 1. Antigravity allowlist -> MUST emit empty stdout (silent exit 0)
+            for cmd in ("blaze test -p foo", "cargo test --lib", "git push origin feat", "pytest tests/"):
+                rc, out = self._run_guard(
+                    {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd, "WaitMsBeforeAsync": 5000}}},
+                    "--mode", "hybrid",
+                )
+                self.assertEqual((rc, out), (0, ""), f"Expected allow for {cmd}")
+
+            # Daemon allowed
+            rc, out = self._run_guard(
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -m http.server", "IsDaemon": True}}},
+                "--mode", "strict",
+            )
+            self.assertEqual((rc, out), (0, ""))
+
+            # Media & bounded slice allowed
+            rc, out = self._run_guard({"toolCall": {"name": "read_file", "args": {"Path": str(img_file)}}})
+            self.assertEqual((rc, out), (0, ""))
+            rc, out = self._run_guard({"toolCall": {"name": "read_file", "args": {"Path": str(big_file), "StartLine": 1, "EndLine": 100}}})
+            self.assertEqual((rc, out), (0, ""))
+
+            # 2. Unbounded large read -> deny on both Antigravity and Claude
+            rc, out = self._run_guard({"toolCall": {"name": "read_file", "args": {"Path": str(big_file)}}})
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["decision"], "deny")
+
+            rc, out = self._run_guard({"tool_name": "Read", "tool_input": {"file_path": str(big_file)}})
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+            # 3. Hybrid: deny pure file-dump/search, auto-convert general shell
+            rc, out = self._run_guard(
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "rg foo src/"}}},
+                "--mode", "hybrid",
+            )
+            self.assertEqual(json.loads(out)["decision"], "deny")
+
+            rc, out = self._run_guard(
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "git log -n 200 --stat", "WaitMsBeforeAsync": 3000}}},
+                "--mode", "hybrid",
+            )
+            parsed = json.loads(out)
+            self.assertEqual(parsed["decision"], "allow")
+            self.assertIn("--b64 ", parsed["overwrite"]["CommandLine"])
+            self.assertEqual(parsed["overwrite"]["WaitMsBeforeAsync"], 10000)
+
+            # Claude/Codex auto-convert via updatedInput
+            rc, out = self._run_guard(
+                {"tool_name": "Bash", "tool_input": {"command": "git log -n 50 | head -20"}},
+                "--mode", "hybrid",
+            )
+            parsed = json.loads(out)
+            self.assertEqual(parsed["hookSpecificOutput"]["permissionDecision"], "allow")
+            self.assertIn("--b64 ", parsed["hookSpecificOutput"]["updatedInput"]["command"])
+
+            # Strict mode denies convertible shell
+            rc, out = self._run_guard(
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "git log -n 50"}}},
+                "--mode", "strict",
+            )
+            self.assertEqual(json.loads(out)["decision"], "deny")
+
+            # Auto mode auto-converts even `cat`
+            rc, out = self._run_guard(
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": f"cat {big_file}"}}},
+                "--mode", "auto",
+            )
+            self.assertEqual(json.loads(out)["decision"], "allow")
+            self.assertIn("--b64 ", json.loads(out)["overwrite"]["CommandLine"])
+
+            # SessionStart injection on Antigravity + Claude/Codex
+            rc, out = self._run_guard({"conversationId": "c1"}, "--harness", "antigravity", "--session-start")
+            self.assertIn("injectSteps", json.loads(out))
+            rc, out = self._run_guard({"hook_event_name": "SessionStart"}, "--harness", "claude", "--session-start")
+            self.assertIn("additionalContext", json.loads(out)["hookSpecificOutput"])
+
+    def test_exec_wrap_shared_fts_and_mcp_bridge(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            shared_fts = tdp / "shared_fts.sqlite"
+            stash_db = tdp / "stash.sqlite"
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(SRC)
+            env["REPLMODE_SHARED_FTS"] = str(shared_fts)
+            env["REPLMODE_STASH_DB"] = str(stash_db)
+
+            # 1. Small output + exact non-zero exit code preserved + tricky quoting via --b64
+            from replmode.exec_wrap import encode_cmd_b64
+
+            tricky = """printf "hello 'world' \\"quoted\\"\\n"; exit 7"""
+            r_small = subprocess.run(
+                [sys.executable, "-m", "replmode", "exec", "--b64", encode_cmd_b64(tricky)],
+                capture_output=True, text=True, env=env, timeout=10,
+            )
+            self.assertEqual(r_small.returncode, 7)
+            self.assertIn("hello 'world' \"quoted\"", r_small.stdout)
+
+            # 2. Large 60 KB output with planted middle needle -> auto-compressed & indexed into shared FTS5
+            big_cmd = (
+                f"{sys.executable} -c "
+                "'for i in range(600): print(f\"line {i:04d} \" + (\"NEEDLE_AUTO_CONVERT_42\" if i == 333 else \"padding \" * 14))'"
+            )
+            r_big = subprocess.run(
+                [sys.executable, "-m", "replmode", "exec", "--b64", encode_cmd_b64(big_cmd)],
+                capture_output=True, text=True, env=env, timeout=15,
+            )
+            self.assertEqual(r_big.returncode, 0)
+            self.assertLess(len(r_big.stdout), 4000)
+            self.assertIn("replmode-exec: compressed", r_big.stdout)
+            self.assertNotIn("NEEDLE_AUTO_CONVERT_42", r_big.stdout)
+            self.assertTrue(shared_fts.is_file())
+
+            # 3. Verify live MCP server immediately queries the auto-captured output via fts_search & stash_get!
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "replmode", "mcp"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, env=env,
+            )
+            try:
+                assert proc.stdin and proc.stdout
+                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n")
+                proc.stdin.flush()
+                proc.stdout.readline()
+
+                code = (
+                    "hits = fts_search('NEEDLE_AUTO_CONVERT_42')\n"
+                    "meta = stash_get('_last_cmd')\n"
+                    "full = stash_get(meta['key'], ns='exec')\n"
+                    "print(json.dumps({'hits': len(hits), 'has_needle': 'NEEDLE_AUTO_CONVERT_42' in hits[0]['snippet'], 'full_len': len(full)}))"
+                )
+                proc.stdin.write(json.dumps({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": "codemode_run", "arguments": {"code": code}},
+                }) + "\n")
+                proc.stdin.flush()
+                resp = json.loads(proc.stdout.readline())
+                res = json.loads(resp["result"]["content"][0]["text"])
+                self.assertGreaterEqual(res["hits"], 1)
+                self.assertTrue(res["has_needle"])
+                self.assertGreater(res["full_len"], 50000)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+                for s in (proc.stdin, proc.stdout, proc.stderr):
+                    if s:
+                        s.close()
+
+    def test_installer_roundtrip_all_harnesses(self) -> None:
+        from replmode import installer
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            # Seed synthetic Antigravity + T3 + Claude + Codex files
+            (home / ".gemini/config").mkdir(parents=True)
+            (home / ".gemini/config/hooks.json").write_text('{"other-hook": {}}\n')
+            t3_cfg = home / ".t3-desktop/userdata/providers/antigravity/prof1/config"
+            t3_cfg.mkdir(parents=True)
+            (t3_cfg / "mcp_config.json").write_text('{"mcpServers": {"keep": {"command": "x"}}}\n')
+            (home / ".claude").mkdir(parents=True)
+            (home / ".claude/settings.json").write_text('{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "keep-me"}]}]}}\n')
+            (home / ".claude.json").write_text('{"mcpServers": {"keep": {"command": "y"}}}\n')
+            (home / ".codex").mkdir(parents=True)
+            (home / ".codex/config.toml").write_text('model = "gpt-5"\n\n[mcp_servers.keep]\ncommand = "z"\n')
+            (home / ".codex/hooks.json").write_text('{"hooks": {"PreToolUse": []}}\n')
+
+            rc = installer.main_install(["all", "--mode", "hybrid", "--with-cache-guard", "--home", str(home)])
+            self.assertEqual(rc, 0)
+            # Idempotent second install
+            rc2 = installer.main_install(["all", "--mode", "strict", "--home", str(home)])
+            self.assertEqual(rc2, 0)
+
+            ag_hooks = json.loads((home / ".gemini/config/hooks.json").read_text())
+            self.assertIn("other-hook", ag_hooks)
+            self.assertIn("replmode-guard", ag_hooks)
+            self.assertIn("--mode strict", ag_hooks["replmode-guard"]["PreToolUse"][0]["hooks"][0]["command"])
+            self.assertIn("codemode", json.loads((t3_cfg / "mcp_config.json").read_text())["mcpServers"])
+
+            cl_hooks = json.loads((home / ".claude/settings.json").read_text())["hooks"]["PreToolUse"]
+            self.assertEqual(len(cl_hooks), 2)  # keep-me + single deduped replmode-guard
+            self.assertIn("codemode", json.loads((home / ".claude.json").read_text())["mcpServers"])
+
+            import tomllib
+            cx_toml = tomllib.loads((home / ".codex/config.toml").read_text())
+            self.assertIn("codemode", cx_toml["mcp_servers"])
+            self.assertIn("keep", cx_toml["mcp_servers"])
+
+            # Uninstall cleanly restores without touching user's other entries
+            rc_rm = installer.main_uninstall(["all", "--home", str(home)])
+            self.assertEqual(rc_rm, 0)
+            self.assertNotIn("replmode-guard", json.loads((home / ".gemini/config/hooks.json").read_text()))
+            self.assertIn("other-hook", json.loads((home / ".gemini/config/hooks.json").read_text()))
+            self.assertNotIn("codemode", json.loads((home / ".claude.json").read_text())["mcpServers"])
+            self.assertIn("keep", json.loads((home / ".claude.json").read_text())["mcpServers"])
+            self.assertNotIn("codemode", tomllib.loads((home / ".codex/config.toml").read_text())["mcp_servers"])
 
 
 if __name__ == "__main__":
