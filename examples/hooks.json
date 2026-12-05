@@ -9,7 +9,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir|run_command",
+        "matcher": "read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir|run_command|write_file|edit_file",
         "hooks": [
           {
             "type": "command",

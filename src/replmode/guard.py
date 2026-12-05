@@ -103,11 +103,12 @@ ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 SHELL_CHAIN_RE = re.compile(r"(<<|\|\||[;`\n]|&&)")
 
 SESSION_START_PROMPT = (
-    "[replmode active — Code Mode First] Batch file inspection, search, git/gh queries, web fetches, "
-    "log analysis, and multi-file edits inside `codemode_run` (`read_many()`, `outline()`, `rg()`, `files()`, "
-    "`git()`, `fetch()`, `sh()`, `patch_many()`, `par()`, `fts_index()`/`fts_search()`, `lsp_symbols()`/`lsp_refs()`, "
-    "`history_search()`, `stash_set()`/`stash_get()`). Persistent L2 variables & `_LAST_OUT` survive turns; "
-    "`history_search` survives `/compact`. Reserve native shell strictly for daemons, builds/tests, and mutating git/infra."
+    "[replmode active — Code Mode First] Batch inspection, search, git/gh queries, web fetches, AND mechanical/batch "
+    "code writing inside `codemode_run`: `replace_all(old, new, word=True)` for repo-wide renames, Python loops + "
+    "`write_many()` for batch functions/scaffolding, `patch_many()` for atomic multi-file edits, `insert_lines()`/"
+    "`delete_lines()` for line edits, plus `read_many()`, `outline()`, `rg()`, `fetch()`, `fts_search()`, `lsp_refs()`, "
+    "`history_search()`, `par()`. Persistent L2 vars & `_LAST_OUT` survive turns; `history_search` survives `/compact`. "
+    "Reserve native tools strictly for daemons, builds/tests, mutating git/infra, and single small surgical edits."
 )
 
 
@@ -392,6 +393,68 @@ def _check_read(harness: str, args: dict[str, Any], max_lines: int, max_bytes: i
     )
 
 
+MAX_BULK_EDIT_HUNKS = 4
+MAX_EDIT_REPLACE_LINES = 100
+
+
+def _check_write_overwrite(harness: str, args: dict[str, Any], mode: str, max_lines: int, max_bytes: int) -> int:
+    """Block full-file overwrites of existing large files; allow brand-new files."""
+    if mode != "enforce":
+        return emit_allow()
+    if args.get("Append") is True:
+        return emit_allow()
+    path_s = args.get("Path") or args.get("file_path")
+    if not isinstance(path_s, str) or not path_s.strip():
+        return emit_allow()
+    p = Path(os.path.expanduser(path_s))
+    if p.suffix.lower() in EXEMPT_EXTS or p.name in EXEMPT_NAMES:
+        return emit_allow()
+    if not p.is_file():
+        return emit_allow()  # Brand-new file creation is fine!
+    try:
+        size = p.stat().st_size
+        with p.open("rb") as f:
+            data = f.read(1024 * 1024)
+        line_count = data.count(b"\n") + 1
+    except OSError:
+        return emit_allow()
+    if size <= max_bytes and line_count <= max_lines:
+        return emit_allow()
+    return emit_deny(
+        harness,
+        f"replmode-guard (enforce): overwriting existing `{p.name}` ({line_count} lines / {size / 1024:.1f} KB) "
+        f"via full-file write wastes output tokens. Use `codemode_run` (`patch_many()`, `replace_all(old, new, word=True)`, "
+        f"`edit()`, `insert_lines()`, `delete_lines()`, or a Python generator + `write_many()`).",
+    )
+
+
+def _check_bulk_edit(harness: str, tool_name: str, args: dict[str, Any], mode: str) -> int:
+    """Block MultiEdit and huge bulk single-tool edits; push mechanical/batch codegen to codemode_run."""
+    if mode != "enforce":
+        return emit_allow()
+    if tool_name == "MultiEdit":
+        return emit_deny(
+            harness,
+            "replmode-guard (enforce): `MultiEdit` blocked — use `codemode_run` (`patch_many()`, "
+            "`replace_all(old, new, word=True)`, `insert_lines()`, or Python codegen) for atomic, token-efficient batch edits.",
+        )
+    edits = args.get("Edits")
+    if isinstance(edits, list) and len(edits) >= MAX_BULK_EDIT_HUNKS:
+        return emit_deny(
+            harness,
+            f"replmode-guard (enforce): {len(edits)} hunks in `{tool_name}` — batch mechanical/multi-hunk edits "
+            f"in `codemode_run` (`patch_many()`, `replace_all(old, new, word=True)`, `insert_lines()`) to save tokens.",
+        )
+    repl = args.get("Replacement") or args.get("new_string") or ""
+    if isinstance(repl, str) and (repl.count("\n") + 1) > MAX_EDIT_REPLACE_LINES:
+        return emit_deny(
+            harness,
+            f"replmode-guard (enforce): replacement is {repl.count(chr(10)) + 1} lines (>{MAX_EDIT_REPLACE_LINES}) — "
+            f"use `codemode_run` (`patch_many()`, `insert_lines()`, or Python loop + `write_many()`) for large/generated edits.",
+        )
+    return emit_allow()
+
+
 def _check_shell(harness: str, args: dict[str, Any], cmd: str, mode: str) -> int:
     kind, label = classify_command(cmd, args)
     if kind == "allow":
@@ -442,8 +505,14 @@ def process_payload(
     if not isinstance(args, dict):
         return emit_allow()
 
+    # 0. Bulk overwrites & MultiEdit -> route to codemode_run batch codegen/refactoring
+    if tool_name in ("write_file", "Write"):
+        return _check_write_overwrite(h, args, norm_mode, max_lines=max_lines, max_bytes=max_bytes)
+    if tool_name in ("edit_file", "Edit", "MultiEdit"):
+        return _check_bulk_edit(h, tool_name, args, norm_mode)
+
     # 1. File reads (`read_file` / `view_file` / `Read`)
-    if tool_name in ("read_file", "view_file", "Read") or ("Path" in args) or ("file_path" in args and tool_name == "Read"):
+    if tool_name in ("read_file", "view_file", "Read") or (not tool_name and "Path" in args) or ("file_path" in args and tool_name == "Read"):
         return _check_read(h, args, max_lines=max_lines, max_bytes=max_bytes)
 
     # 2. Single-purpose wasteful native tools -> batch in `codemode_run`

@@ -60,7 +60,7 @@ class TestReplmodeMCP(unittest.TestCase):
         try:
             init = rpc("initialize", {"protocolVersion": "2024-11-05"})
             self.assertEqual(init["result"]["serverInfo"]["name"], "replmode")
-            self.assertEqual(init["result"]["serverInfo"]["version"], "4.2.0")
+            self.assertEqual(init["result"]["serverInfo"]["version"], "4.3.0")
             tools = rpc("tools/list")["result"]["tools"]
             self.assertEqual([t["name"] for t in tools], ["codemode_search", "codemode_run"])
 
@@ -419,6 +419,20 @@ class TestGuardExecAndInstaller(unittest.TestCase):
             self.assertEqual(json.loads(out)["decision"], "allow")
             self.assertIn("--b64 ", json.loads(out)["overwrite"]["CommandLine"])
 
+            # Bulk write overwrite of existing large file -> denied in enforce, brand-new file allowed!
+            rc, out = self._run_guard({"toolCall": {"name": "write_file", "args": {"Path": str(big_file), "Overwrite": True, "Content": "x"}}})
+            self.assertEqual(json.loads(out)["decision"], "deny")
+            rc, out = self._run_guard({"toolCall": {"name": "write_file", "args": {"Path": str(Path(td) / "brand_new.py"), "Content": "x = 1\n"}}})
+            self.assertEqual((rc, out), (0, ""))
+
+            # MultiEdit & >=4-hunk edit_file denied in enforce; small single surgical edit allowed!
+            rc, out = self._run_guard({"tool_name": "MultiEdit", "tool_input": {"file_path": str(big_file), "edits": []}})
+            self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny")
+            rc, out = self._run_guard({"toolCall": {"name": "edit_file", "args": {"Path": str(big_file), "Edits": [{"Target": "a", "Replacement": "b"}] * 4}}})
+            self.assertEqual(json.loads(out)["decision"], "deny")
+            rc, out = self._run_guard({"toolCall": {"name": "edit_file", "args": {"Path": str(big_file), "Target": "x_1 = 1", "Replacement": "x_1 = 2"}}})
+            self.assertEqual((rc, out), (0, ""))
+
             # SessionStart injection on Antigravity + Claude/Codex
             rc, out = self._run_guard({"conversationId": "c1"}, "--harness", "antigravity", "--session-start")
             self.assertIn("injectSteps", json.loads(out))
@@ -588,6 +602,58 @@ class TestGuardExecAndInstaller(unittest.TestCase):
             self.assertIn("keep", json.loads((home / ".claude.json").read_text())["mcpServers"])
             self.assertNotIn("codemode", tomllib.loads((home / ".codex/config.toml").read_text())["mcp_servers"])
 
+
+    def test_batch_refactor_and_codegen_helpers(self) -> None:
+        proc, rpc, run = _spawn_mcp()
+        try:
+            rpc("initialize", {"protocolVersion": "2024-11-05"})
+            with tempfile.TemporaryDirectory() as td:
+                tdp = Path(td)
+                # 1. write_many scaffolds 12 modules atomically + generates 24 functions in 1 call
+                out_w = run(
+                    f"root = Path({str(tdp)!r})\n"
+                    "mods = {}\n"
+                    "for i in range(12):\n"
+                    "    mods[root / f'mod_{i:02d}.py'] = (\n"
+                    "        f'def legacy_token_calc_{i}(legacy_token_val, legacy_token_extra=1):\\n'\n"
+                    "        f'    return legacy_token_val + legacy_token_extra + {i}\\n'\n"
+                    "        f'def helper_{i}():\\n'\n"
+                    "        f'    return legacy_token_calc_{i}(10)  # keep legacy_token_extra_name untouched\\n'\n"
+                    "    )\n"
+                    "print(write_many(mods))"
+                )
+                self.assertIn("wrote 12 files", out_w)
+
+                # 2. replace_all(word=True) renames ONLY whole-word `legacy_token_val` across all 12 files
+                out_r = run(
+                    f"d = replace_all('legacy_token_val', 'budget_tokens', {str(tdp)!r}, glob='*.py', word=True, dry_run=True)\n"
+                    f"a = replace_all('legacy_token_val', 'budget_tokens', {str(tdp)!r}, glob='*.py', word=True)\n"
+                    f"txt = read({str(tdp / 'mod_00.py')!r})\n"
+                    "print(json.dumps({'dry': d['total_replacements'], 'applied': a['total_replacements'], 'files': a['files_changed'], 'has_new': 'budget_tokens' in txt, 'kept_extra': 'legacy_token_extra' in txt}))"
+                )
+                pr = json.loads(out_r)
+                self.assertEqual(pr["dry"], 24)
+                self.assertEqual(pr["applied"], 24)
+                self.assertEqual(pr["files"], 12)
+                self.assertTrue(pr["has_new"])
+                self.assertTrue(pr["kept_extra"])
+
+                # 3. insert_lines + delete_lines (zero surrounding context needed)
+                out_l = run(
+                    f"p = {str(tdp / 'mod_00.py')!r}\n"
+                    "r1 = insert_lines(p, 1, '# HEADER_GENERATED', before=True)\n"
+                    "r2 = delete_lines(p, 1, 1)\n"
+                    "print(json.dumps({'r1': r1, 'r2': r2, 'starts_def': read(p).startswith('def ')}))"
+                )
+                pl = json.loads(out_l)
+                self.assertIn("inserted 1 lines", pl["r1"])
+                self.assertIn("deleted 1 lines", pl["r2"])
+                self.assertTrue(pl["starts_def"])
+        finally:
+            for s in (proc.stdin, proc.stdout, proc.stderr):
+                if s:
+                    s.close()
+            proc.wait(timeout=5)
 
 if __name__ == "__main__":
     unittest.main()
