@@ -464,6 +464,63 @@ def _spawn_with_env(env: dict[str, str]) -> tuple[subprocess.Popen[str], Any, An
     return p, rpc, run
 
 
+
+def bench_8_batch_rename_and_codegen(run: Any) -> dict[str, Any]:
+    # 50-file mechanical whole-word rename + scaffolding 10 modules (50 typed handler functions) in ONE turn!
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        src_dir = tdp / "pkg"
+        src_dir.mkdir()
+        for i in range(50):
+            (src_dir / f"svc_{i:02d}.py").write_text(
+                f"def handle_{i}(old_quota_limit: int, old_quota_limit_max: int = 350000) -> int:\n"
+                f"    if old_quota_limit > old_quota_limit_max:\n"
+                f"        return old_quota_limit_max\n"
+                f"    return old_quota_limit + {i}\n",
+                encoding="utf-8",
+            )
+        existing_bytes = sum(p.stat().st_size for p in src_dir.glob("*.py"))
+
+        gen_dir = tdp / "generated"
+        script = (
+            f"r = replace_all('old_quota_limit', 'token_budget', {str(src_dir)!r}, glob='*.py', word=True)\n"
+            "mods = {}\n"
+            "for m in range(10):\n"
+            "    fns = []\n"
+            "    for k in range(5):\n"
+            "        idx = m * 5 + k\n"
+            "        fns.append(f'def route_{idx:02d}(x: int, scale: int = {idx + 1}) -> int:\\n    return x * scale + {idx}\\n')\n"
+            f"    mods[Path({str(gen_dir)!r}) / f'routes_{{m:02d}}.py'] = '\\n'.join(fns)\n"
+            "w = write_many(mods)\n"
+            "print(json.dumps({'files_changed': r['files_changed'], 'repls': r['total_replacements'], 'wrote': w}))"
+        )
+        out, dt_ms = run(script)
+        parsed = json.loads(out)
+        assert parsed["files_changed"] == 50 and parsed["repls"] == 150
+        sample = (src_dir / "svc_00.py").read_text()
+        assert "token_budget" in sample and "old_quota_limit_max" in sample
+        gen_bytes = 0
+        for gp in sorted(gen_dir.glob("*.py")):
+            txt = gp.read_text()
+            gen_bytes += len(txt)
+            compile(txt, str(gp), "exec")
+
+        # Baseline transfers ~2x existing bytes (Target + Replacement across 50 edits) + full generated code across 10 writes
+        baseline_bytes = existing_bytes * 2 + gen_bytes
+        repl_bytes = len(script) + len(out)
+        return {
+            "name": "8. Mechanical 50-File Rename + 50-Function Scaffolding (1 turn vs 60)",
+            "baseline_bytes": baseline_bytes,
+            "replmode_bytes": repl_bytes,
+            "baseline_tokens": _tok(baseline_bytes),
+            "replmode_tokens": _tok(repl_bytes),
+            "reduction_pct": round((1 - repl_bytes / baseline_bytes) * 100, 2),
+            "latency_ms": round(dt_ms, 1),
+            "baseline_round_trips": 60,
+            "replmode_round_trips": 1,
+            "verified": True,
+        }
+
 def main() -> int:
     results = [bench_1_startup_and_schema()]
     p, rpc, run = _spawn()
@@ -474,9 +531,11 @@ def main() -> int:
         results.append(bench_4_persistent_repl_and_overflow(run))
         results.append(bench_5_lsp_semantic_and_atomic_patch(run))
         results.append(bench_6_l3_post_compaction_recall(run))
+        b8 = bench_8_batch_rename_and_codegen(run)
     finally:
         _close(p)
     results.append(bench_7_hook_auto_convert())
+    results.append(b8)
 
     out_path = ROOT / "bench" / "results.json"
     out_path.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")

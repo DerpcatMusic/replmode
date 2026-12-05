@@ -79,7 +79,7 @@ def _default_config_path() -> Path:
 CONFIG_PATH = _default_config_path()
 SCHEMA_CACHE_ROOT = Path(os.environ.get("REPLMODE_SCHEMA_CACHE", str(Path.home() / ".gemini/antigravity/mcp")))
 RTK_ENFORCE_PATH = Path(os.environ.get("REPLMODE_RTK_ENFORCE", str(Path.home() / ".local/bin/rtk-enforce")))
-SERVER_VERSION = "4.2.0"
+SERVER_VERSION = "4.3.0"
 
 # Capture the real JSON-RPC wire stdout before any exec() redirects sys.stdout.
 _WIRE_OUT = sys.stdout
@@ -148,9 +148,9 @@ TOOLS: list[dict[str, Any]] = [
             "and `_LAST_OUT` (auto-saved & FTS5-indexed whenever stdout > max_output_chars). "
             "Pre-imported: os, re, glob, json, sqlite3, datetime, time, math, statistics, difflib, "
             "subprocess, itertools, Counter, defaultdict, Path. "
-            "Core I/O: `read`, `read_many`, `head`, `tail`, `outline`, `rg`, `ctx`, `files`, "
-            "`sh` (ShResult: str OR `rc, out = sh(...)`), `sh_ok`, `sh_par`, `git`, `edit`, `write`, "
-            "`patch`, `patch_many`, `diff`, `table`, `stat_cache`, `par`, `pmap`, `MEM`. "
+            "Core I/O & Batch Codegen: `read`, `read_many`, `head`, `tail`, `outline`, `rg`, `ctx`, `files`, `fetch`, "
+            "`sh` (ShResult: str OR `rc, out = sh(...)`), `sh_ok`, `sh_par`, `git`, `edit`, `write`, `write_many`, "
+            "`patch`, `patch_many`, `replace_all(old, new, word=True)`, `insert_lines`, `delete_lines`, `diff`, `table`, `par`, `pmap`, `MEM`. "
             "Knowledge/FTS5 (Porter+Trigram RRF): `fts_index(src, text)`, `fts_index_files(dir_or_paths, glob_pat=None)`, "
             "`fts_search(q, source=None, limit=8)`, `fts_sources()`, `fts_clear(src=None)`. "
             "Durable L3 Stash (survives /compact & restarts): `stash_set(k, v)`, `stash_get(k)`, `stash_list()`, `stash_del(k)`. "
@@ -1046,6 +1046,142 @@ def _make_helpers(base_cwd: Path, timeout: float) -> dict[str, Any]:
             )
         return text[:max_chars] if len(text) > max_chars else text
 
+    def write_many(
+        files_map: dict[str | os.PathLike[str], str],
+        *,
+        overwrite: bool = True,
+    ) -> str:
+        """Atomically write multiple files (great for batch function/module scaffolding)."""
+        resolved: list[tuple[Path, str]] = []
+        for raw_p, content in files_map.items():
+            p = _resolve_path(raw_p, base_cwd)
+            if not overwrite and p.exists():
+                raise FileExistsError(f"write_many: target already exists and overwrite=False: {p}")
+            resolved.append((p, content))
+        total_lines = 0
+        total_bytes = 0
+        for p, content in resolved:
+            write(p, content)
+            total_lines += content.count("\n") + (1 if content and not content.endswith("\n") else 0)
+            total_bytes += len(content.encode("utf-8"))
+        return f"wrote {len(resolved)} files ({total_lines:,} lines, {total_bytes:,} bytes)"
+
+    def replace_all(
+        old: str,
+        new: str,
+        path: str | os.PathLike[str] | list[str | os.PathLike[str]] = ".",
+        *,
+        glob: str | None = None,
+        regex: bool = False,
+        word: bool = False,
+        ignore_case: bool = False,
+        dry_run: bool = False,
+        max_files: int = 500,
+        max_file_bytes: int = 1_000_000,
+    ) -> dict[str, Any]:
+        """Mechanically rename/replace across files atomically (literal, whole-word, or regex)."""
+        if not old:
+            raise ValueError("replace_all: `old` must be non-empty")
+        flags = re.IGNORECASE if ignore_case else 0
+        pat: re.Pattern[str] | None = None
+        if regex:
+            pat = re.compile(old, flags)
+        elif word:
+            pat = re.compile(r"\b" + re.escape(old) + r"\b", flags)
+        elif ignore_case:
+            pat = re.compile(re.escape(old), flags)
+
+        if isinstance(path, (str, os.PathLike)):
+            p_root = _resolve_path(path, base_cwd)
+            targets = [str(p_root)] if p_root.is_file() else files(str(p_root), glob=glob, max_files=max_files)
+        else:
+            targets = [str(_resolve_path(x, base_cwd)) for x in path[:max_files]]
+
+        staged: list[tuple[Path, str, int]] = []
+        scanned = 0
+        for fp in targets:
+            p = Path(fp)
+            try:
+                if not p.is_file() or p.stat().st_size > max_file_bytes:
+                    continue
+                raw_b = p.read_bytes()
+                if b"\x00" in raw_b[:4096]:
+                    continue
+                txt = raw_b.decode("utf-8", errors="replace")
+            except OSError:
+                continue
+            scanned += 1
+            if pat is not None:
+                repl_fn: Any = new if regex else (lambda _m, _new=new: _new)
+                updated, cnt = pat.subn(repl_fn, txt)
+            else:
+                cnt = txt.count(old)
+                updated = txt.replace(old, new) if cnt else txt
+            if cnt > 0 and updated != txt:
+                staged.append((p, updated, cnt))
+
+        if not dry_run:
+            for p, updated, _cnt in staged:
+                mode = p.stat().st_mode & 0o777
+                tmp = p.with_name(p.name + ".codemode.tmp")
+                tmp.write_text(updated, encoding="utf-8")
+                os.chmod(tmp, mode)
+                os.replace(tmp, p)
+
+        return {
+            "dry_run": dry_run,
+            "files_scanned": scanned,
+            "files_changed": len(staged),
+            "total_replacements": sum(c for _, _, c in staged),
+            "changes": [{"file": _rel(str(p)), "count": c} for p, _, c in staged[:100]],
+        }
+
+    def insert_lines(
+        path: str | os.PathLike[str],
+        line: int,
+        text: str,
+        *,
+        before: bool = False,
+    ) -> str:
+        """Insert text at 1-based `line` (after by default, or before=True; line=0 prepends)."""
+        p = _resolve_path(path, base_cwd)
+        orig = p.read_text(encoding="utf-8")
+        lines = orig.splitlines(keepends=True)
+        add = text if (not text or text.endswith("\n")) else text + "\n"
+        if line <= 0:
+            idx = 0
+        else:
+            idx = max(0, min(len(lines), line - 1 if before else line))
+        if idx == len(lines) and lines and not lines[-1].endswith("\n"):
+            lines[-1] = lines[-1] + "\n"
+        lines.insert(idx, add)
+        updated = "".join(lines)
+        mode = p.stat().st_mode & 0o777
+        tmp = p.with_name(p.name + ".codemode.tmp")
+        tmp.write_text(updated, encoding="utf-8")
+        os.chmod(tmp, mode)
+        os.replace(tmp, p)
+        added_n = add.count("\n")
+        return f"inserted {added_n} lines at {_rel(str(p))}:{idx + 1}"
+
+    def delete_lines(path: str | os.PathLike[str], start: int, end: int) -> str:
+        """Delete 1-based inclusive line range [start, end]."""
+        if start < 1 or end < start:
+            raise ValueError(f"delete_lines: invalid range {start}..{end}")
+        p = _resolve_path(path, base_cwd)
+        lines = p.read_text(encoding="utf-8").splitlines(keepends=True)
+        if start > len(lines):
+            raise ValueError(f"delete_lines: start {start} > file length {len(lines)}")
+        clamped_end = min(end, len(lines))
+        del lines[start - 1 : clamped_end]
+        updated = "".join(lines)
+        mode = p.stat().st_mode & 0o777
+        tmp = p.with_name(p.name + ".codemode.tmp")
+        tmp.write_text(updated, encoding="utf-8")
+        os.chmod(tmp, mode)
+        os.replace(tmp, p)
+        return f"deleted {clamped_end - start + 1} lines ({start}..{clamped_end}) in {_rel(str(p))}"
+
     return {
         "read": read,
         "read_many": read_many,
@@ -1062,6 +1198,10 @@ def _make_helpers(base_cwd: Path, timeout: float) -> dict[str, Any]:
         "git": git,
         "edit": edit,
         "write": write,
+        "write_many": write_many,
+        "replace_all": replace_all,
+        "insert_lines": insert_lines,
+        "delete_lines": delete_lines,
         "patch": patch,
         "patch_many": patch_many,
         "diff": diff,

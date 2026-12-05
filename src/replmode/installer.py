@@ -149,7 +149,7 @@ def install_antigravity(
             ],
             "PreToolUse": [
                 {
-                    "matcher": "read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir|run_command",
+                    "matcher": "read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir|run_command|write_file|edit_file",
                     "hooks": [
                         {"type": "command", "command": guard_pre, "timeout": 5}
                     ],
@@ -215,7 +215,7 @@ def install_claude(*, home: Path, mcp_name: str, mode: str, dry_run: bool) -> li
     hooks["PreToolUse"] = _upsert_hook_list(
         list(hooks.get("PreToolUse") or []),
         new_entry={
-            "matcher": "Bash|Read|Grep|Glob|WebFetch",
+            "matcher": "Bash|Read|Grep|Glob|WebFetch|Write|Edit|MultiEdit",
             "hooks": [{"type": "command", "command": guard_pre, "timeout": 5}],
         },
     )

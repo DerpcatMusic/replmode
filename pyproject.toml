@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "replmode"
-version = "4.2.0"
+version = "4.3.0"
 description = "Stop burning Google Antigravity, Claude Code & Codex quota: 2-tool Persistent Python REPL + Hybrid FTS5 + Lazy LSP MCP server with universal PreToolUse enforcement hooks."
 readme = "README.md"
 license = { text = "MIT" }
