@@ -1249,6 +1249,17 @@ def write_msg(obj: dict[str, Any]) -> None:
 
 
 def main() -> int:
+    global _WIRE_OUT
+    # Isolate the JSON-RPC wire on a private duplicated FD and route OS fd 1 -> stderr
+    # so child processes spawned inside `codemode_run` without capture_output=True can
+    # NEVER corrupt the MCP stdio stream.
+    try:
+        proto_fd = os.dup(1)
+        os.dup2(2, 1)
+        _WIRE_OUT = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+    except OSError:
+        _WIRE_OUT = sys.stdout
+
     for line in sys.stdin:
         line = line.strip()
         if not line:
