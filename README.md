@@ -136,7 +136,7 @@ Run `python3 bench/run_bench.py` on your own machine (`bench/results.json`):
 |---|:---:|:---:|:---:|
 | 1-command installer (`replmode install <target>`) | Native + IDE + T3 profiles | `~/.claude.json` + `settings.json` | `~/.codex/config.toml` + `hooks.json` |
 | 2-tool MCP (`codemode_search` + `codemode_run`) | Yes | Yes | Yes |
-| `PreToolUse` deny + `overwrite`/`updatedInput` auto-convert | Yes | Yes | Yes |
+| `PreToolUse` deny + `overwrite`/`updatedInput` auto-convert | Yes (+ Swarm-Worker `replmode run` auto-detect!) | Yes | Yes |
 | `SessionStart` routing injection | Yes (`injectSteps`) | Yes (`additionalContext`) | Yes (`additionalContext`) |
 | Auto-FTS5 shared bridge (`replmode-exec` → `fts_search`) | Yes | Yes | Yes |
 | Lossless L3 `history_search` post-`/compact` | Yes (`transcript.jsonl`) | Stash L3 | Stash L3 |

@@ -112,6 +112,66 @@ SESSION_START_PROMPT = (
 )
 
 
+SWARM_WORKER_SESSION_PROMPT = (
+    "[replmode swarm-worker mode] Antigravity swarm workers do not have MCP tools — use `run_command` with "
+    "`replmode run <<'PY'\\n...\\nPY` to batch `read_many()`, `outline()`, `rg()`, `files()`, `git()`, "
+    "`replace_all(old, new, word=True)`, `write_many()`, `patch_many()`, `insert_lines()`, `lsp_symbols()`, "
+    "`fts_search()`, and `par()` in ONE call instead of dozens of tiny `read_file` slices."
+)
+SWARM_WORKER_MAX_LINES = 400
+SWARM_WORKER_MAX_BYTES = 32768
+
+
+def _is_antigravity_mcp_less_worker(harness: str, payload: dict[str, Any]) -> bool:
+    """Detect Antigravity App swarm workers (nesting_depth > 0, non-builtin agent) in <1 ms.
+
+    Swarm workers do NOT receive MCP tools (`codemode_run`), so denying tools and telling them
+    to call `codemode_run` traps them in tiny `read_file` slice storms.
+    """
+    if harness != "antigravity":
+        return False
+    force = os.environ.get("REPLMODE_FORCE_WORKER", "").strip().lower()
+    if force in ("1", "true", "yes"):
+        return True
+    if force in ("0", "false", "no"):
+        return False
+    cid = payload.get("conversationId")
+    if not isinstance(cid, str) or not cid.strip():
+        return False
+
+    db_candidates: list[Path] = []
+    tp = payload.get("transcriptPath")
+    if isinstance(tp, str) and tp:
+        p = Path(os.path.expanduser(tp))
+        for anc in p.parents:
+            if anc.name == "brain":
+                db_candidates.append(anc.parent / "conversation_summaries.db")
+                break
+    db_candidates.append(Path.home() / ".gemini/antigravity/conversation_summaries.db")
+
+    import sqlite3
+
+    for dbp in db_candidates:
+        if not dbp.is_file():
+            continue
+        try:
+            con = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=0.5)
+            try:
+                row = con.execute(
+                    "SELECT nesting_depth, agent_name FROM conversation_summaries WHERE conversation_id = ?",
+                    (cid,),
+                ).fetchone()
+            finally:
+                con.close()
+            if row is not None:
+                depth = int(row[0] or 0)
+                agent = str(row[1] or "").strip()
+                return depth > 0 and agent not in ("", "self", "research")
+        except Exception:
+            continue
+    return False
+
+
 def _normalize_mode(mode: str) -> str:
     m = (mode or "enforce").strip().lower()
     if m == "strict":
@@ -190,13 +250,13 @@ def emit_rewrite_cmd(harness: str, orig_args: dict[str, Any], new_cmd: str, reas
     return 0
 
 
-def emit_session_start(harness: str) -> int:
+def emit_session_start(harness: str, *, prompt: str = SESSION_START_PROMPT) -> int:
     if harness == "antigravity":
         print(
             json.dumps(
                 {
                     "injectSteps": [
-                        {"systemMessage": {"systemMessage": SESSION_START_PROMPT}}
+                        {"systemMessage": {"systemMessage": prompt}}
                     ]
                 }
             )
@@ -207,7 +267,7 @@ def emit_session_start(harness: str) -> int:
                 {
                     "hookSpecificOutput": {
                         "hookEventName": "SessionStart",
-                        "additionalContext": SESSION_START_PROMPT,
+                        "additionalContext": prompt,
                     }
                 }
             )
@@ -240,9 +300,9 @@ def classify_command(cmd: str, args: dict[str, Any]) -> tuple[str, str]:
     if not stripped:
         return "allow", "empty"
 
-    # Never double-wrap commands already routed through replmode-exec
-    if "replmode-exec" in stripped.split()[:2] or re.match(r"^(?:\S+\s+-m\s+replmode\s+exec)\b", stripped):
-        return "allow", "replmode-exec"
+    # Never double-wrap commands already routed through replmode-exec or `replmode run`
+    if "replmode-exec" in stripped.split()[:2] or re.match(r"^(?:\S+\s+-m\s+replmode\s+(?:exec|run)|(?:\S+/)?replmode\s+run)\b", stripped):
+        return "allow", "replmode"
 
     rest = stripped
     while True:
@@ -338,7 +398,7 @@ def classify_command(cmd: str, args: dict[str, Any]) -> tuple[str, str]:
     return "convertible", exe
 
 
-def _check_read(harness: str, args: dict[str, Any], max_lines: int, max_bytes: int) -> int:
+def _check_read(harness: str, args: dict[str, Any], max_lines: int, max_bytes: int, *, worker_cli: bool = False) -> int:
     path_s = args.get("Path") or args.get("file_path") or args.get("AbsolutePath")
     if not isinstance(path_s, str) or not path_s.strip():
         return emit_allow()
@@ -387,9 +447,15 @@ def _check_read(harness: str, args: dict[str, Any], max_lines: int, max_bytes: i
     )
     return emit_deny(
         harness,
-        f"replmode-guard: `{p.name}` is {line_count_s} lines ({kb:.1f} KB); {span_note} exceeds "
-        f"{max_lines}-line / {max_bytes // 1024}KB budget. Batch inspection in `codemode_run` "
-        f"(`read_many()`, `outline()`, `rg()`, `lsp_symbols()`, `fts_index()`) or pass a <={max_lines}-line slice.",
+        (
+            f"replmode-guard (swarm-worker): `{p.name}` is {line_count_s} lines ({kb:.1f} KB); {span_note} exceeds "
+            f"{max_lines}-line cap. Use `run_command` with `replmode run` (`read_many()`, `outline()`, `rg()`, `lsp_symbols()`) "
+            f"or pass a <={max_lines}-line slice."
+            if worker_cli else
+            f"replmode-guard: `{p.name}` is {line_count_s} lines ({kb:.1f} KB); {span_note} exceeds "
+            f"{max_lines}-line / {max_bytes // 1024}KB budget. Batch inspection in `codemode_run` "
+            f"(`read_many()`, `outline()`, `rg()`, `lsp_symbols()`, `fts_index()`) or pass a <={max_lines}-line slice."
+        ),
     )
 
 
@@ -489,10 +555,13 @@ def process_payload(
     max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> int:
     h = detect_harness(payload, harness)
+    is_worker = _is_antigravity_mcp_less_worker(h, payload)
     if session_start or payload.get("hookEventName") == "SessionStart" or payload.get("hook_event_name") == "SessionStart":
-        return emit_session_start(h)
+        return emit_session_start(h, prompt=SWARM_WORKER_SESSION_PROMPT if is_worker else SESSION_START_PROMPT)
 
-    norm_mode = _normalize_mode(mode)
+    norm_mode = "auto" if is_worker else _normalize_mode(mode)
+    eff_max_lines = max(max_lines, SWARM_WORKER_MAX_LINES) if is_worker else max_lines
+    eff_max_bytes = max(max_bytes, SWARM_WORKER_MAX_BYTES) if is_worker else max_bytes
 
     if h == "antigravity":
         tc = payload.get("toolCall") or {}
@@ -513,7 +582,7 @@ def process_payload(
 
     # 1. File reads (`read_file` / `view_file` / `Read`)
     if tool_name in ("read_file", "view_file", "Read") or (not tool_name and "Path" in args) or ("file_path" in args and tool_name == "Read"):
-        return _check_read(h, args, max_lines=max_lines, max_bytes=max_bytes)
+        return _check_read(h, args, max_lines=eff_max_lines, max_bytes=eff_max_bytes, worker_cli=is_worker)
 
     # 2. Single-purpose wasteful native tools -> batch in `codemode_run`
     if tool_name in NATIVE_REDIRECT_TOOLS:
