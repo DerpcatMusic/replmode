@@ -1,0 +1,81 @@
+[
+  {
+    "name": "1. Schema Overhead (2 tools vs 4-server 70-tool stack)",
+    "baseline_bytes": 50400,
+    "replmode_bytes": 2964,
+    "baseline_tokens": 12600,
+    "replmode_tokens": 741,
+    "reduction_pct": 94.12,
+    "cold_start_median_ms": 33.5,
+    "baseline_round_trips": 4,
+    "replmode_round_trips": 1,
+    "verified": true
+  },
+  {
+    "name": "2. 200-File / 1.3 MB Repo Audit (all 3 planted bugs)",
+    "baseline_bytes": 1150362,
+    "replmode_bytes": 240,
+    "baseline_tokens": 287590,
+    "replmode_tokens": 60,
+    "reduction_pct": 99.98,
+    "latency_ms": 77.6,
+    "baseline_round_trips": 200,
+    "replmode_round_trips": 1,
+    "verified": true
+  },
+  {
+    "name": "3. 300 KB Log & Docs Flood (Hybrid Porter + Trigram FTS5)",
+    "baseline_bytes": 290390,
+    "replmode_bytes": 289,
+    "baseline_tokens": 72598,
+    "replmode_tokens": 72,
+    "reduction_pct": 99.9,
+    "index_ms": 11.4,
+    "query_ms": 0.21,
+    "latency_ms": 22.6,
+    "baseline_round_trips": 3,
+    "replmode_round_trips": 1,
+    "verified": true
+  },
+  {
+    "name": "4. 3-Turn Persistent L2 REPL + _LAST_OUT Overflow Recovery",
+    "baseline_bytes": 477728,
+    "replmode_bytes": 1304,
+    "baseline_tokens": 119432,
+    "replmode_tokens": 326,
+    "reduction_pct": 99.73,
+    "turn2_recovery_ms": 0.5,
+    "turn3_persisted_ms": 0.3,
+    "latency_ms": 7.8,
+    "baseline_round_trips": 4,
+    "replmode_round_trips": 3,
+    "verified": true
+  },
+  {
+    "name": "5. Persistent LSP Semantic Refs vs Raw File + Grep (124 false hits -> 2 true)",
+    "baseline_bytes": 6609,
+    "replmode_bytes": 99,
+    "baseline_tokens": 1652,
+    "replmode_tokens": 25,
+    "reduction_pct": 98.5,
+    "clangd_cold_ms": 17.9,
+    "clangd_warm_ms": 32.3,
+    "rust_analyzer_ms": 8.2,
+    "grep_false_positives_eliminated": 122,
+    "baseline_round_trips": 3,
+    "replmode_round_trips": 1,
+    "verified": true
+  },
+  {
+    "name": "6. Post-Compaction Lossless L3 History Recall (400 KB transcript)",
+    "baseline_bytes": 399959,
+    "replmode_bytes": 156,
+    "baseline_tokens": 99990,
+    "replmode_tokens": 39,
+    "reduction_pct": 99.96,
+    "latency_ms": 0.7,
+    "baseline_round_trips": 1,
+    "replmode_round_trips": 1,
+    "verified": true
+  }
+]

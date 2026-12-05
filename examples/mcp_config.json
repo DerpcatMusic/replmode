@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "replmode": {
+      "command": "replmode-mcp",
+      "args": []
+    }
+  }
+}

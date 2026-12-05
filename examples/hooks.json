@@ -1,0 +1,11 @@
+{
+  "cache-guard": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "replmode-cache-guard",
+        "timeout": 5
+      }
+    ]
+  }
+}

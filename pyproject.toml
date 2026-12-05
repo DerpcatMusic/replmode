@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "replmode"
+version = "4.0.0"
+description = "Zero-dependency 2-tool MCP server fusing Persistent Python REPL (RLM L2), Lossless L3 History & Stash, Hybrid FTS5 (Porter BM25 + Trigram RRF), Lazy Persistent LSP, and MCP Proxying."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "DerpcatMusic" }]
+keywords = ["mcp", "codemode", "rlm", "repl", "fts5", "lsp", "llm", "agent", "token-efficiency"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries",
+]
+dependencies = []
+
+[project.scripts]
+replmode = "replmode.server:main"
+replmode-mcp = "replmode.server:main"
+replmode-cache-guard = "replmode.cache_guard:main"
+replmode-idle-compactor = "replmode.idle_compactor:main"
+
+[project.urls]
+Homepage = "https://github.com/DerpcatMusic/replmode"
+Repository = "https://github.com/DerpcatMusic/replmode"
+Issues = "https://github.com/DerpcatMusic/replmode/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/replmode"]

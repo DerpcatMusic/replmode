@@ -1,0 +1,300 @@
+"""Comprehensive non-circular test suite for replmode (stdlib unittest only)."""
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from replmode import cache_guard, engines, idle_compactor  # noqa: E402
+
+
+def _spawn_mcp() -> tuple[subprocess.Popen[str], callable, callable]:
+    env = {**os.environ, "PYTHONPATH": str(SRC)}
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "replmode"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    seq = [0]
+
+    def rpc(method: str, params: dict | None = None) -> dict:
+        seq[0] += 1
+        req = {"jsonrpc": "2.0", "id": seq[0], "method": method, "params": params or {}}
+        assert proc.stdin and proc.stdout
+        proc.stdin.write(json.dumps(req) + "\n")
+        proc.stdin.flush()
+        line = proc.stdout.readline()
+        assert line, f"EOF on {method}; stderr={proc.stderr.read() if proc.stderr else ''}"
+        return json.loads(line)
+
+    def run(code: str, **kw) -> str:
+        resp = rpc("tools/call", {"name": "codemode_run", "arguments": {"code": code, **kw}})
+        res = resp["result"]
+        txt = res["content"][0]["text"]
+        assert not res.get("isError"), f"Tool error:\n{txt}"
+        return txt
+
+    return proc, rpc, run
+
+
+class TestReplmodeMCP(unittest.TestCase):
+    def test_mcp_e2e_repl_fts_stash_patch_and_lsp(self) -> None:
+        proc, rpc, run = _spawn_mcp()
+        try:
+            init = rpc("initialize", {"protocolVersion": "2024-11-05"})
+            self.assertEqual(init["result"]["serverInfo"]["name"], "replmode")
+            self.assertEqual(init["result"]["serverInfo"]["version"], "4.0.0")
+            tools = rpc("tools/list")["result"]["tools"]
+            self.assertEqual([t["name"] for t in tools], ["codemode_search", "codemode_run"])
+
+            # ShResult dual mode (str + (rc, out) unpacking)
+            out_sh = run("r = sh('printf hello', raw=True)\nrc, s = sh('printf world', raw=True)\nprint(r.upper(), rc, s, r.ok)")
+            self.assertIn("HELLO 0 world True", out_sh)
+
+            # Persistent REPL across turns + isolation + whos/drop/reset
+            run("vals = [i * 3 for i in range(100)]\ndef f(x): return x + 5\nprint('ok')")
+            out2 = run("print(vals[10], f(7), [w['name'] for w in whos()])")
+            self.assertIn("30 12", out2)
+            self.assertIn("vals", out2)
+            self.assertIn("False", run("print('vals' in globals())", session="isolated"))
+            self.assertIn("['vals']", run("print(drop('vals'))"))
+            self.assertIn("False", run("print('f' in globals())", reset=True))
+
+            # RLM overflow -> _LAST_OUT + automatic FTS5 '_last_out' recovery
+            out_ov = run(
+                "lines = [f'row {i:04d} filler alpha beta' for i in range(350)]\n"
+                "lines[175] = 'row 0175 UNIQUE_OVERFLOW_MARKER_99182 critical'\n"
+                "print('\\n'.join(lines))",
+                max_output_chars=1400,
+            )
+            self.assertIn("_LAST_OUT", out_ov)
+            self.assertNotIn("UNIQUE_OVERFLOW_MARKER_99182", out_ov)
+            out_rec = run(
+                "hits = fts_search('UNIQUE_OVERFLOW_MARKER_99182', source='_last_out')\n"
+                "print(len(_LAST_OUT), len(hits), 'UNIQUE_OVERFLOW_MARKER_99182' in hits[0]['snippet'])"
+            )
+            self.assertIn("True", out_rec)
+
+            # Hybrid FTS5: Porter conceptual + Trigram exact identifier substring
+            out_fts = run(
+                "fts_index('d', '# Cache\\nThe compactor evicts stale buffers.\\nconst autoCompactWindow = 383000;\\n')\n"
+                "h1 = fts_search('compacting eviction', source='d')\n"
+                "h2 = fts_search('CompactWin', source='d')\n"
+                "print(len(h1), len(h2))"
+            )
+            self.assertEqual(out_fts.strip(), "1 1")
+
+            # Atomic patch_many rollback proof: failure in file B leaves file A 100% untouched
+            with tempfile.TemporaryDirectory() as td:
+                fa = Path(td) / "a.txt"
+                fb = Path(td) / "b.txt"
+                fa.write_text("alpha = 1\n")
+                fb.write_text("beta = 2\n")
+                out_pm = run(
+                    f"try:\n  patch_many({{{str(fa)!r}: [('alpha = 1', 'alpha = 9')], {str(fb)!r}: [('MISSING', 'x')]}})\n"
+                    "  print('NO_ERR')\nexcept Exception as e:\n  print('ROLLED_BACK', type(e).__name__)"
+                )
+                self.assertIn("ROLLED_BACK", out_pm)
+                self.assertEqual(fa.read_text(), "alpha = 1\n")
+
+                # Live LSP test (clangd / rust-analyzer if installed)
+                if shutil.which("clangd"):
+                    cf = Path(td) / "t.c"
+                    cf.write_text("int add_one(int x) { return x + 1; }\nint main(void) { return add_one(41); }\n")
+                    out_c = run(
+                        f"p = {str(cf)!r}\n"
+                        "syms = lsp_symbols(p)\n"
+                        "defs = lsp_def(p, 2, 27)\n"
+                        "refs = lsp_refs(p, 1, 6)\n"
+                        "stopped = lsp_stop()\n"
+                        "print([s['name'] for s in syms], defs[0]['line'], len(refs), stopped)"
+                    )
+                    self.assertIn("add_one", out_c)
+                    self.assertIn("1 2 1", out_c)
+
+                if shutil.which("rust-analyzer"):
+                    rc_v = subprocess.run(["rust-analyzer", "--version"], capture_output=True)
+                    if rc_v.returncode == 0:
+                        rdir = Path(td) / "crate_t"
+                        (rdir / "src").mkdir(parents=True)
+                        (rdir / "Cargo.toml").write_text('[package]\nname = "crate_t"\nversion = "0.1.0"\nedition = "2021"\n')
+                        rf = rdir / "src" / "lib.rs"
+                        rf.write_text("pub struct TokenCap { pub max: usize }\npub fn ok(t: &TokenCap) -> usize { t.max }\n")
+                        out_rs = run(
+                            f"p = {str(rf)!r}\n"
+                            "syms = lsp_symbols(p)\n"
+                            "stopped = lsp_stop()\n"
+                            "print([s['name'] for s in syms], stopped)"
+                        )
+                        self.assertIn("TokenCap", out_rs)
+                        self.assertIn(" 1", out_rs)
+
+            # Stash write for cross-restart verification
+            run("stash_set('test_restart_key', {'n': 350000}, ns='__unit__')\nprint('stashed')")
+        finally:
+            for s in (proc.stdin, proc.stdout, proc.stderr):
+                if s:
+                    s.close()
+            proc.wait(timeout=5)
+
+        # Fresh subprocess confirms durable L3 stash survival
+        proc2, rpc2, run2 = _spawn_mcp()
+        try:
+            rpc2("initialize", {"protocolVersion": "2024-11-05"})
+            out_s = run2("v = stash_get('test_restart_key', ns='__unit__'); d = stash_del('test_restart_key', ns='__unit__'); print(v, d)")
+            self.assertIn("350000", out_s)
+            self.assertIn("True", out_s)
+        finally:
+            for s in (proc2.stdin, proc2.stdout, proc2.stderr):
+                if s:
+                    s.close()
+            proc2.wait(timeout=5)
+
+
+class TestCacheGuardAndIdleCompactor(unittest.TestCase):
+    def test_cache_guard_zero_mutation_and_alarms(self) -> None:
+        now = datetime.datetime(2026, 12, 5, 12, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
+
+        def iso(mins: float) -> str:
+            return datetime.datetime.fromtimestamp(now - mins * 60, tz=datetime.timezone.utc).isoformat()
+
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td) / "t.jsonl"
+            orig_state = cache_guard.STATE_PATH
+            cache_guard.STATE_PATH = Path(td) / "state.json"
+            try:
+                # 1. Normal hot turn below 350k -> strictly {} (zero KV cache mutation)
+                tp.write_text(json.dumps({"input_tokens": 3000, "cache_read_tokens": 200000, "created_at": iso(1)}) + "\n")
+                self.assertEqual(cache_guard.evaluate({"conversationId": "c1", "transcriptPath": str(tp)}, now_ts=now), {})
+
+                # 2. Crosses 350k -> fires once, then deduped on next call
+                tp.write_text(json.dumps({"input_tokens": 5000, "cache_read_tokens": 350000, "created_at": iso(1)}) + "\n")
+                r = cache_guard.evaluate({"conversationId": "c1", "transcriptPath": str(tp)}, now_ts=now)
+                self.assertIn("355k", str(r))
+                self.assertEqual(cache_guard.evaluate({"conversationId": "c1", "transcriptPath": str(tp)}, now_ts=now), {})
+
+                # 3. Two consecutive cr=0 calls -> broken cache alarm
+                tp.write_text(
+                    json.dumps({"input_tokens": 80000, "cache_read_tokens": 0, "created_at": iso(2)}) + "\n"
+                    + json.dumps({"input_tokens": 85000, "cache_read_tokens": 0, "created_at": iso(1)}) + "\n"
+                )
+                r_bad = cache_guard.evaluate({"conversationId": "c2", "transcriptPath": str(tp)}, now_ts=now)
+                self.assertIn("ALARM", str(r_bad))
+
+                # 4. >=35m idle on >=200k thread -> idle cliff advisory
+                tp.write_text(json.dumps({"input_tokens": 4000, "cache_read_tokens": 210000, "created_at": iso(40)}) + "\n")
+                r_idle = cache_guard.evaluate({"conversationId": "c3", "transcriptPath": str(tp)}, now_ts=now)
+                self.assertIn("35m", str(r_idle))
+            finally:
+                cache_guard.STATE_PATH = orig_state
+
+    def test_idle_compactor_never_touches_working_programs(self) -> None:
+        now = datetime.datetime(2026, 12, 5, 12, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
+
+        def iso(mins: float) -> str:
+            return datetime.datetime.fromtimestamp(now - mins * 60, tz=datetime.timezone.utc).isoformat()
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            db = tdp / "statev2.sqlite"
+            con = sqlite3.connect(db)
+            con.executescript(
+                """
+                CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, title TEXT, provider_instance_id TEXT, active_provider_thread_id TEXT, deleted_at TEXT, archived_at TEXT, updated_at TEXT, payload_json TEXT);
+                CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT, driver TEXT, payload_json TEXT);
+                CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, thread_id TEXT, ordinal INT, status TEXT, completed_at TEXT, payload_json TEXT);
+                CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id TEXT, status TEXT);
+                CREATE TABLE orchestration_v2_projection_turn_items (thread_id TEXT, type TEXT, status TEXT);
+                CREATE TABLE orchestration_v2_projection_subagents (thread_id TEXT, status TEXT, completion_delivery_state TEXT);
+                CREATE TABLE orchestration_v2_projection_context_transfers (target_thread_id TEXT, type TEXT, status TEXT);
+                CREATE TABLE workflow_waits (run_id TEXT, key TEXT, watch_json TEXT, signalled_at TEXT);
+                CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT, role TEXT, created_at TEXT, search_text TEXT, payload_json TEXT);
+                """
+            )
+
+            def add(tid: str, *, tok=360_000, idle=28.0, active_run=False, item=None, sub=None, lines=None):
+                con.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?,?,?)",
+                            (tid, tid, "antigravity", f"pt:{tid}", None, None, iso(idle), "{}"))
+                con.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?)",
+                            (f"pt:{tid}", "antigravity", json.dumps({"contextUsage": {"usedTokens": tok}, "nativeThreadRef": {"nativeId": f"n-{tid}"}})))
+                con.execute("INSERT INTO orchestration_v2_projection_runs VALUES (?,?,?,?,?,?)",
+                            (f"r:{tid}:1", tid, 1, "completed", iso(idle), "{}"))
+                if active_run:
+                    con.execute("INSERT INTO orchestration_v2_projection_runs VALUES (?,?,?,?,?,?)",
+                                (f"r:{tid}:2", tid, 2, "running", None, "{}"))
+                if item:
+                    con.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES (?,?,?)", (tid, item[0], item[1]))
+                if sub:
+                    con.execute("INSERT INTO orchestration_v2_projection_subagents VALUES (?,?,?)", (tid, sub[0], sub[1]))
+                con.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?,?,?,?,?)", (tid, "user", iso(idle + 1), "go", "{}"))
+                if lines is not None:
+                    tp = tdp / f"userdata/providers/antigravity/i/antigravity-acp/brain/n-{tid}/.system_generated/logs/transcript.jsonl"
+                    tp.parent.mkdir(parents=True, exist_ok=True)
+                    tp.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+                    mt = now - idle * 60
+                    os.utime(tp, (mt, mt))
+
+            add("ok_idle")
+            add("ok_stale_todo", item=("todo_list", "running"))
+            add("skip_running_run", active_run=True)
+            add("skip_running_cmd", item=("command_execution", "running"))
+            add("skip_subagent", sub=("running", "none"))
+            add("skip_mid_turn", lines=[{"type": "RUN_COMMAND", "status": "DONE"}])
+            add("skip_broken_cache", lines=[
+                {"type": "PLANNER_RESPONSE", "status": "DONE", "input_tokens": 355000, "cache_read_tokens": 0, "created_at": iso(29)},
+                {"type": "PLANNER_RESPONSE", "status": "DONE", "input_tokens": 360000, "cache_read_tokens": 0, "created_at": iso(28)},
+            ])
+            add("skip_past_cliff", idle=36.0)
+            con.commit()
+            con.close()
+
+            elig, _ = idle_compactor.find_candidates(db, now_ts=now, state={}, t3_home=tdp)
+            self.assertEqual(sorted(x["thread_id"] for x in elig), ["ok_idle", "ok_stale_todo"])
+
+            # Verify live t3-bridge dispatch refuses RUN_STATE_RUNNING and accepts RUN_STATE_IDLE
+            sock_p = tdp / "bridge.sock"
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_p))
+            srv.listen(4)
+
+            def serve() -> None:
+                for _ in range(3):
+                    conn, _ = srv.accept()
+                    req = json.loads(conn.recv(65536).decode())
+                    if req["action"] == "get_conversation":
+                        st = "RUN_STATE_RUNNING" if req["params"]["conversation_id"] == "busy" else "RUN_STATE_IDLE"
+                        resp = {"ok": True, "data": {"conversation": {"state": {"runState": st}, "annotations": {"archived": False}}}}
+                    else:
+                        resp = {"ok": True}
+                    conn.sendall((json.dumps(resp) + "\n").encode())
+                    conn.close()
+
+            th = threading.Thread(target=serve, daemon=True)
+            th.start()
+            rc_b, _ = idle_compactor.dispatch_native_compact("busy", sock_path=sock_p)
+            rc_i, _ = idle_compactor.dispatch_native_compact("idle", sock_path=sock_p)
+            th.join(timeout=2)
+            srv.close()
+            self.assertEqual(rc_b, 2)
+            self.assertEqual(rc_i, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
