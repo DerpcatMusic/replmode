@@ -61,6 +61,37 @@ def _main_run(argv: list[str]) -> int:
     return 1 if is_err else 0
 
 
+def _main_compact_agy(argv: list[str]) -> int:
+    import argparse
+    import json
+    from pathlib import Path
+    from .idle_compactor import compact_native_conversation
+
+    parser = argparse.ArgumentParser(
+        prog="replmode compact-agy",
+        description="Real handoff compaction for Native Antigravity App: distill -> spawn fresh ~2k-token chat -> tag old chat.",
+    )
+    parser.add_argument("conversation_id", help="Antigravity App conversation UUID to compact.")
+    parser.add_argument("--handoff-file", type=Path, help="Path to pre-written handoff markdown summary (skips extra LLM call).")
+    parser.add_argument("--summary", help="Inline handoff summary text (skips extra LLM call).")
+    parser.add_argument("--used-tokens", type=int, default=0, help="Optional current token count for metadata.")
+    parser.add_argument("--archive-old", action="store_true", help="Archive the old bloated conversation after spawning the compacted one.")
+    ns = parser.parse_args(argv)
+
+    summary = ns.summary
+    if summary is None and ns.handoff_file:
+        summary = ns.handoff_file.read_text(encoding="utf-8")
+
+    rc, info = compact_native_conversation(
+        ns.conversation_id,
+        summary_text=summary,
+        used_tokens=ns.used_tokens,
+        archive_old=ns.archive_old,
+    )
+    print(json.dumps(info, indent=2))
+    return 0 if rc == 0 else rc
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] == "mcp":
@@ -80,7 +111,7 @@ def main(argv: list[str] | None = None) -> int:
             "  replmode guard [options]                Run PreToolUse / SessionStart hook\n"
             "  replmode run [-c CODE | FILE | stdin]   Run replmode Python helpers directly via CLI\n  replmode exec (--b64 STR | -- CMD...)   Run command with auto-FTS5 overflow capture\n"
             "  replmode cache-guard                    Run PreInvocation hot-cache guard\n"
-            "  replmode idle-compactor [options]       Run safe pre-expiry idle compactor\n"
+            "  replmode compact-agy <CONV_ID> [opts]   Real handoff compaction for Native Antigravity App\n  replmode idle-compactor [options]       Run safe pre-expiry idle compactor\n"
         )
         return 0
     if cmd in ("-V", "--version", "version"):
@@ -112,6 +143,8 @@ def main(argv: list[str] | None = None) -> int:
         from .cache_guard import main as cg_main
 
         return cg_main()
+    if cmd == "compact-agy":
+        return _main_compact_agy(rest)
     if cmd == "idle-compactor":
         from .idle_compactor import main as ic_main
 

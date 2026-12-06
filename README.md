@@ -140,7 +140,7 @@ Run `python3 bench/run_bench.py` on your own machine (`bench/results.json`):
 | `SessionStart` routing injection | Yes (`injectSteps`) | Yes (`additionalContext`) | Yes (`additionalContext`) |
 | Auto-FTS5 shared bridge (`replmode-exec` → `fts_search`) | Yes | Yes | Yes |
 | Lossless L3 `history_search` post-`/compact` | Yes (`transcript.jsonl`) | Stash L3 | Stash L3 |
-| `PreInvocation` cache guard + safe 22–34m idle compactor | Yes (`--with-cache-guard`) | Native Claude idle compact | Native Codex compact |
+| `PreInvocation` cache guard + real handoff compaction (`compact-agy` / `/compact` skill) | Yes (`--with-cache-guard`) | Native Claude idle compact | Native Codex compact |
 
 ---
 

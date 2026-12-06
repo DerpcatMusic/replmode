@@ -613,7 +613,8 @@ def find_native_candidates(
                 info["skip"] = "cache_already_broken"
                 inspected.append(info)
                 continue
-            if str(tinfo.get("last_user_text") or "").strip().lower() == "/compact":
+            lu = str(tinfo.get("last_user_text") or "").strip().lower()
+            if lu == "/compact" or "<compact_handoff>" in lu or "pre-expiry auto-compaction" in lu:
                 info["skip"] = "already_compact"
                 inspected.append(info)
                 continue
@@ -641,7 +642,12 @@ def find_native_candidates(
                 continue
 
             dedup_key = f"native:{cid}"
-            if (seen.get(dedup_key) or {}).get("step_count") == int(step_count or 0):
+            prev_native = seen.get(dedup_key) or {}
+            if prev_native.get("compacted_into"):
+                info["skip"] = "already_compacted"
+                inspected.append(info)
+                continue
+            if prev_native.get("step_count") == int(step_count or 0):
                 info["skip"] = "already_dispatched"
                 inspected.append(info)
                 continue
@@ -666,26 +672,176 @@ def dispatch_compact(thread_id: str, t3_bin: Path = T3_BIN, t3_home: Path = T3_H
     return p.returncode, (p.stdout or p.stderr).strip()
 
 
-def dispatch_native_compact(conv_id: str, sock_path: Path = AGY_BRIDGE_SOCK) -> tuple[int, str]:
-    """Verify live RUN_STATE_IDLE via t3-bridge, then send `/compact` as user."""
+_COMPACT_SUFFIX_RE = re.compile(r"\s*\(Compacted(?:\s*#(\d+))?\)\s*$")
+_HANDOFF_TAG_RE = re.compile(r"<COMPACT_HANDOFF>\s*(.*?)\s*</COMPACT_HANDOFF>", re.DOTALL | re.IGNORECASE)
+
+NATIVE_SUMMARY_PROMPT_TMPL = (
+    "Context has reached {used_tokens:,} tokens while idle (pre-expiry auto-compaction). "
+    "Do NOT call any tools, run any commands, or edit any files. "
+    "Reply ONLY with a dense <=700-word continuation handoff inside <COMPACT_HANDOFF>...</COMPACT_HANDOFF> "
+    "so work can resume cleanly in a fresh 0-token conversation:\n"
+    "1. Primary goal & user constraints\n"
+    "2. Repo/worktree paths, current git branch & HEAD\n"
+    "3. Completed & verified work\n"
+    "4. Key architectural decisions & exact file paths\n"
+    "5. Exact open items & next action"
+)
+
+
+def _next_compacted_title(title: str) -> str:
+    base = (title or "Conversation").strip()
+    m = _COMPACT_SUFFIX_RE.search(base)
+    if not m:
+        return f"{base} (Compacted)"
+    n = int(m.group(1) or 1) + 1
+    stem = _COMPACT_SUFFIX_RE.sub("", base).strip() or "Conversation"
+    return f"{stem} (Compacted #{n})"
+
+
+def _build_continuation_prompt(
+    old_conv_id: str,
+    old_title: str,
+    summary_text: str,
+    used_tokens: int = 0,
+) -> str:
+    tok_note = f" (compacted from ~{used_tokens:,} tokens)" if used_tokens > 0 else ""
+    return (
+        f"# Compacted Continuation of [{old_title or old_conv_id[:12]}](conversation://{old_conv_id}){tok_note}\n\n"
+        f"{summary_text.strip()}\n\n"
+        f"---\n"
+        f"**Lossless history access:** Full uncompacted transcript remains queryable via `replmode` L3:\n"
+        f"`history_search('<query>', conv_id='{old_conv_id}')` / `history_step(n, conv_id='{old_conv_id}')`.\n\n"
+        f"Acknowledge in 1–2 concise sentences that context is loaded and wait for the user's next instruction. "
+        f"Do NOT run any tools or make edits yet."
+    )
+
+
+def compact_native_conversation(
+    conv_id: str,
+    *,
+    summary_text: str | None = None,
+    used_tokens: int = 0,
+    archive_old: bool = False,
+    sock_path: Path = AGY_BRIDGE_SOCK,
+    state_path: Path = STATE_PATH,
+) -> tuple[int, dict[str, Any]]:
+    """Perform REAL compaction for a Native Antigravity App conversation via sanctioned t3-bridge APIs.
+
+    1. Verify live RUN_STATE_IDLE & not already tagged `compacted` via GetConversation.
+    2. If `summary_text` is not provided, request ONE hot-cache handoff summary inside the existing
+       conversation (no tools, wait=True) while its prompt cache is still warm.
+    3. Spawn a fresh ~2k-token continuation conversation in the exact same project via `new_conversation`.
+    4. Best-effort tag the old conversation `compacted` (and optionally archive it) via `UpdateConversation`,
+       and permanently record `compacted_into` in state.json so it can NEVER trigger twice.
+    """
     try:
         meta = _bridge_call("get_conversation", {"conversation_id": conv_id}, sock_path=sock_path, timeout=15.0)
         conv = (meta.get("data") or {}).get("conversation") or meta.get("data") or {}
         run_state = ((conv.get("state") or {}).get("runState") or "").upper()
-        archived = bool((conv.get("annotations") or {}).get("archived"))
+        annotations = conv.get("annotations") or {}
+        md = conv.get("metadata") or {}
+        archived = bool(annotations.get("archived"))
+        existing_tags = [str(t) for t in (annotations.get("tags") or [])]
+
         if archived:
-            return 2, "skipped: archived"
-        if run_state and run_state != "RUN_STATE_IDLE":
-            return 2, f"skipped: live runState={run_state}"
-        res = _bridge_call(
-            "send_message",
-            {"conversation_id": conv_id, "message": "/compact", "as_user": True},
-            sock_path=sock_path,
-            timeout=30.0,
-        )
-        return 0, json.dumps(res)[:160]
+            return 2, {"skipped": "archived"}
+        if "compacted" in {t.lower() for t in existing_tags}:
+            return 2, {"skipped": "already_tagged_compacted"}
+        if summary_text is None and run_state and run_state != "RUN_STATE_IDLE":
+            return 2, {"skipped": f"live runState={run_state}"}
+
+        orig_title = str(annotations.get("title") or (conv.get("state") or {}).get("summary") or conv_id[:12]).strip()
+        project_id = str(md.get("projectId") or "").strip() or None
+
+        handoff = (summary_text or "").strip()
+        if not handoff:
+            prompt = NATIVE_SUMMARY_PROMPT_TMPL.format(used_tokens=used_tokens or DEFAULT_THRESHOLD)
+            sres = _bridge_call(
+                "send_message",
+                {
+                    "conversation_id": conv_id,
+                    "message": prompt,
+                    "as_user": True,
+                    "wait": True,
+                    "timeout_secs": 90,
+                },
+                sock_path=sock_path,
+                timeout=110.0,
+            )
+            reply = str(((sres.get("wait") or {}).get("reply") or {}).get("content") or "").strip()
+            m = _HANDOFF_TAG_RE.search(reply)
+            handoff = m.group(1).strip() if m else reply
+            if len(handoff) < 80:
+                return 1, {"error": f"handoff summary too short ({len(handoff)} chars)"}
+
+        new_title = _next_compacted_title(orig_title)
+        cont_prompt = _build_continuation_prompt(conv_id, orig_title, handoff, used_tokens=used_tokens)
+        new_params: dict[str, Any] = {
+            "title": new_title,
+            "message": cont_prompt,
+        }
+        if project_id:
+            new_params["project"] = project_id
+        nres = _bridge_call("new_conversation", new_params, sock_path=sock_path, timeout=45.0)
+        new_cid = str(nres.get("conversation_id") or "").strip()
+        if not new_cid:
+            return 1, {"error": f"new_conversation did not return conversation_id: {json.dumps(nres)[:160]}"}
+
+        # Best-effort tag old conversation `compacted` (and optional archive) via documented UpdateConversation
+        new_tags = list(dict.fromkeys([*existing_tags, "compacted"]))
+        upd_ann: dict[str, Any] = {"tags": new_tags}
+        if archive_old:
+            upd_ann["archived"] = True
+        try:
+            _bridge_call(
+                "update_conversation",
+                {"conversation_id": conv_id, "annotations": upd_ann},
+                sock_path=sock_path,
+                timeout=15.0,
+            )
+        except Exception:
+            pass
+
+        # Permanently lock old conversation in state so idle-compactor can NEVER re-trigger on it
+        st = _load_state(state_path)
+        st[f"native:{conv_id}"] = {
+            "compacted_into": new_cid,
+            "ts": datetime.datetime.now(datetime.timezone.utc).timestamp(),
+            "used_tokens": used_tokens,
+        }
+        _save_state(st, state_path)
+
+        return 0, {
+            "ok": True,
+            "old_conversation_id": conv_id,
+            "new_conversation_id": new_cid,
+            "title": new_title,
+            "project_id": project_id,
+            "link": f"[{new_title}](conversation://{new_cid})",
+        }
     except Exception as exc:
-        return 1, str(exc)
+        return 1, {"error": str(exc)}
+
+
+def dispatch_native_compact(
+    conv_id: str,
+    sock_path: Path = AGY_BRIDGE_SOCK,
+    *,
+    used_tokens: int = 0,
+    state_path: Path = STATE_PATH,
+) -> tuple[int, str]:
+    """Run real handoff compaction for an idle Native Antigravity App conversation."""
+    rc, info = compact_native_conversation(
+        conv_id,
+        used_tokens=used_tokens,
+        sock_path=sock_path,
+        state_path=state_path,
+    )
+    if rc == 2:
+        return 2, f"skipped: {info.get('skipped', 'unknown')}"
+    if rc != 0:
+        return 1, str(info.get("error") or info)
+    return 0, json.dumps(info)[:200]
 
 
 def main() -> int:
@@ -695,9 +851,9 @@ def main() -> int:
     ap.add_argument("--min-idle", type=float, default=DEFAULT_MIN_IDLE_MIN, help="Min idle minutes (default 22)")
     ap.add_argument("--max-idle", type=float, default=DEFAULT_MAX_IDLE_MIN, help="Max idle minutes (default 34)")
     ap.add_argument(
-        "--enable-native-bridge-compact",
+        "--no-native-agy",
         action="store_true",
-        help="Opt-in: dispatch /compact to Native Antigravity App over t3-bridge (disabled by default; ConversationService/SendMessage does not intercept /compact).",
+        help="Skip Native Antigravity App handoff compaction (T3 Code threads only).",
     )
     args = ap.parse_args()
 
@@ -741,13 +897,15 @@ def main() -> int:
         if rc == 0:
             state[tid] = {"run_id": x["run_id"], "ts": now, "used_tokens": x["used_tokens"]}
             dirty = True
-    if args.enable_native_bridge_compact:
+    if not args.no_native_agy:
         for x in nat_elig:
             cid = x["thread_id"]
-            rc, out = dispatch_native_compact(cid)
-            print(f"agy-idle-compactor [native-agy]: /compact -> {cid} ({x['used_tokens']:,} tok, idle {x['idle_min']}m) rc={rc} {out[:160]}", flush=True)
+            rc, out = dispatch_native_compact(cid, used_tokens=x["used_tokens"])
+            print(f"agy-idle-compactor [native-agy]: handoff-compact -> {cid} ({x['used_tokens']:,} tok, idle {x['idle_min']}m) rc={rc} {out[:200]}", flush=True)
             if rc == 0:
-                state[x["dedup_key"]] = {"step_count": x["step_count"], "ts": now, "used_tokens": x["used_tokens"]}
+                # Reload state updated by compact_native_conversation so we keep `compacted_into`
+                state = _load_state()
+                state.setdefault(x["dedup_key"], {}).update({"step_count": x["step_count"], "ts": now, "used_tokens": x["used_tokens"]})
                 dirty = True
     if dirty:
         _save_state(state)
