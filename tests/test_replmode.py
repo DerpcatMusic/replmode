@@ -60,7 +60,7 @@ class TestReplmodeMCP(unittest.TestCase):
         try:
             init = rpc("initialize", {"protocolVersion": "2024-11-05"})
             self.assertEqual(init["result"]["serverInfo"]["name"], "replmode")
-            self.assertEqual(init["result"]["serverInfo"]["version"], "4.4.1")
+            self.assertEqual(init["result"]["serverInfo"]["version"], "4.5.0")
             tools = rpc("tools/list")["result"]["tools"]
             self.assertEqual([t["name"] for t in tools], ["codemode_search", "codemode_run"])
 
@@ -281,13 +281,46 @@ class TestCacheGuardAndIdleCompactor(unittest.TestCase):
             srv.bind(str(sock_p))
             srv.listen(4)
 
+            seen_actions: list[str] = []
+            created_payloads: list[dict] = []
+            tagged_ids: list[str] = []
+            state_p = tdp / "state.json"
+
             def serve() -> None:
-                for _ in range(3):
+                for _ in range(6):
                     conn, _ = srv.accept()
                     req = json.loads(conn.recv(65536).decode())
-                    if req["action"] == "get_conversation":
-                        st = "RUN_STATE_RUNNING" if req["params"]["conversation_id"] == "busy" else "RUN_STATE_IDLE"
-                        resp = {"ok": True, "data": {"conversation": {"state": {"runState": st}, "annotations": {"archived": False}}}}
+                    act = req["action"]
+                    seen_actions.append(act)
+                    if act == "get_conversation":
+                        cid = req["params"]["conversation_id"]
+                        st = "RUN_STATE_RUNNING" if cid == "busy" else "RUN_STATE_IDLE"
+                        tags = ["compacted"] if cid in tagged_ids else []
+                        resp = {
+                            "ok": True,
+                            "data": {
+                                "conversation": {
+                                    "state": {"runState": st, "summary": "Audio Engine Parity"},
+                                    "metadata": {"projectId": "proj-matari"},
+                                    "annotations": {"title": "Audio Engine Parity", "archived": False, "tags": tags},
+                                }
+                            },
+                        }
+                    elif act == "send_message":
+                        resp = {
+                            "ok": True,
+                            "wait": {
+                                "reply": {
+                                    "content": "<COMPACT_HANDOFF>Goal: ship parity. Branch: feat/parity @ abc123. Completed: DSP + UI. Next: run final bench.</COMPACT_HANDOFF>"
+                                }
+                            },
+                        }
+                    elif act == "new_conversation":
+                        created_payloads.append(req["params"])
+                        resp = {"ok": True, "conversation_id": "new-fresh-0001"}
+                    elif act == "update_conversation":
+                        tagged_ids.append(req["params"]["conversation_id"])
+                        resp = {"ok": True}
                     else:
                         resp = {"ok": True}
                     conn.sendall((json.dumps(resp) + "\n").encode())
@@ -295,12 +328,21 @@ class TestCacheGuardAndIdleCompactor(unittest.TestCase):
 
             th = threading.Thread(target=serve, daemon=True)
             th.start()
-            rc_b, _ = idle_compactor.dispatch_native_compact("busy", sock_path=sock_p)
-            rc_i, _ = idle_compactor.dispatch_native_compact("idle", sock_path=sock_p)
+            rc_b, _ = idle_compactor.dispatch_native_compact("busy", sock_path=sock_p, state_path=state_p)
+            rc_i, out_i = idle_compactor.dispatch_native_compact("idle", sock_path=sock_p, used_tokens=399000, state_path=state_p)
+            # 2nd call on already-tagged `idle` MUST skip with rc=2 (zero infinite loops!)
+            rc_i2, out_i2 = idle_compactor.dispatch_native_compact("idle", sock_path=sock_p, used_tokens=399000, state_path=state_p)
             th.join(timeout=2)
             srv.close()
             self.assertEqual(rc_b, 2)
-            self.assertEqual(rc_i, 0)
+            self.assertEqual(rc_i, 0, out_i)
+            self.assertEqual(rc_i2, 2, out_i2)
+            self.assertEqual(len(created_payloads), 1)
+            self.assertEqual(created_payloads[0]["project"], "proj-matari")
+            self.assertEqual(created_payloads[0]["title"], "Audio Engine Parity (Compacted)")
+            self.assertIn("history_search", created_payloads[0]["message"])
+            self.assertEqual(json.loads(state_p.read_text())["native:idle"]["compacted_into"], "new-fresh-0001")
+            self.assertEqual(idle_compactor._next_compacted_title("Foo (Compacted)"), "Foo (Compacted #2)")
 
             # Anti-loop regression: XML-wrapped <USER_REQUEST>/compact</USER_REQUEST> & ineffective retry blocked!
             self.assertEqual(

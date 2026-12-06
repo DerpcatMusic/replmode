@@ -301,7 +301,7 @@ def classify_command(cmd: str, args: dict[str, Any]) -> tuple[str, str]:
         return "allow", "empty"
 
     # Never double-wrap commands already routed through replmode-exec or `replmode run`
-    if "replmode-exec" in stripped.split()[:2] or re.match(r"^(?:\S+\s+-m\s+replmode\s+(?:exec|run)|(?:\S+/)?replmode\s+run)\b", stripped):
+    if "replmode-exec" in stripped.split()[:2] or re.match(r"^(?:\S+\s+-m\s+replmode\s+(?:exec|run|compact-agy)|(?:\S+/)?replmode\s+(?:run|compact-agy))\b", stripped):
         return "allow", "replmode"
 
     rest = stripped
